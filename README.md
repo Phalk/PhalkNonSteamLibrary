@@ -2,7 +2,7 @@
 
 Phalk Non-Steam Library adds achievement, playtime, metadata, community, and music features to non-Steam games in your Steam library. Most features work with little setup; some achievement sources and game links need to be configured.
 
-Steam renders the library and activity views using the data the plugin provides. The plugin also adds settings and game-properties pages, plus a small submenu in the game's context menu. It does not inject custom CSS into Steam, but it does integrate with Steam's internal UI APIs, which can change with Steam updates.
+Steam renders the library and activity views using the data the plugin provides. The plugin also adds settings and game-properties pages, plus a small submenu in the game's context menu. **It does not inject custom CSS into Steam.**
 
 - **Achievements and playtime:** View progress from local files, GOG, Epic Games, and RetroAchievements. Steam can show a notification when a local achievement unlocks while its game is running.
 - **Game details and links:** Link a shortcut to its Steam counterpart or import details and media from IGDB. Edit the link and game details in the game's properties. Per-game options can disable automatic linking and music playback.
