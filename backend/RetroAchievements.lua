@@ -1,0 +1,185 @@
+local millennium = require('millennium')
+local utils = require('utils')
+local fs = require('fs')
+local json = require('json')
+local M = {}
+
+local config=require('phalk_config')
+local dir=config.dir
+local catalogs, sessions = {}, {}
+local function read(path)
+  local raw=utils.read_file(path)
+  if type(raw)=='string' then local ok,data=pcall(json.decode,raw);if ok and type(data)=='table' then return data end end
+end
+local function validAccount(account) return type(account)=='string' and account:match('^%d+$') and #account<=20 end
+local function configPath(account) return fs.join(dir,'retroachievements-'..account..'.json') end
+local function settings(account)
+  if not validAccount(account) then return {} end
+  return read(config.path('retroachievements-'..account..'.json')) or {}
+end
+function GetRetroAchievementsSettings(account)
+  local c=settings(account)
+  return json.encode({username=c.username or '',configured=type(c.key)=='string' and c.key~='' and type(c.username)=='string' and c.username~=''})
+end
+function SaveRetroAchievementsSettings(payload)
+  local ok,req=pcall(json.decode,payload or '')
+  if not ok or type(req)~='table' or not validAccount(req.account) then return '{"error":"Invalid Steam account."}' end
+  local old=settings(req.account)
+  local user=type(req.username)=='string' and req.username:match('^%s*(.-)%s*$') or ''
+  local key=type(req.apiKey)=='string' and req.apiKey:match('^%s*(.-)%s*$') or ''
+  if key=='' then key=old.key or '' end
+  if not req.clear and (not user:match('^[%w_%-]+$') or #user>64 or not key:match('^[%w]+$') or #key<16 or #key>128) then
+    return '{"error":"Enter your RetroAchievements username and Web API key."}'
+  end
+  if not fs.is_directory(dir) then fs.create_directories(dir) end
+  local value=req.clear and {} or {username=user,key=key}
+  if not utils.write_file(configPath(req.account),json.encode(value)) then return '{"error":"Could not save RetroAchievements settings."}' end
+  sessions[req.account]=nil
+  return GetRetroAchievementsSettings(req.account)
+end
+
+local function encode(s) return (tostring(s):gsub('([^%w%-%_%.%~])',function(c)return string.format('%%%02X',c:byte()) end)) end
+local function api(state, endpoint, query)
+  if os.time()<(state.retry or 0) then return nil end
+  local ok,http=pcall(require,'http');if not ok or type(http.get)~='function' then return nil end
+  local good,res=pcall(http.get,'https://retroachievements.org/API/API_'..endpoint..'.php?y='..encode(state.key)..'&'..query,{timeout=8,user_agent='PhalkLibrary',headers={Accept='application/json'}})
+  if good and type(res)=='table' and tonumber(res.status)==200 and type(res.body)=='string' and #res.body<=16*1024*1024 then
+    local parsed,data=pcall(json.decode,res.body)
+    if parsed and type(data)=='table' and not data.Error and not data.error then return data end
+  end
+  state.retry=os.time()+60 -- Never log a URL containing credentials.
+end
+local function titleKey(title)
+  local s=tostring(title or ''):lower():gsub('([^:]+),%s*the(%s*:)', 'the %1%2'):gsub('^(.-),%s*the$', 'the %1')
+  return (s:gsub('[^%w\128-\255]',''))
+end
+local extensions={nes=7,fc=7,sfc=3,smc=3,gb=4,gbc=6,gba=5,n64=2,z64=2,v64=2,nds=18,gen=1,md=1,sms=11,gg=15,pce=8,a26=25,a78=51,lynx=13,rvz=16,gcm=16}
+local hints={{'snes',3},{'super nintendo',3},{'super famicom',3},{'snes9x',3},{'bsnes',3},{'nintendo 64',2},{'mupen64',2},{'project64',2},{'game boy advance',5},{'mgba',5},{'game boy color',6},{'game boy',4},{'nintendo ds',18},{'melonds',18},{'desmume',18},{'gamecube',16},{'playstation 2',21},{'pcsx2',21},{'playstation portable',41},{'ppsspp',41},{'duckstation',12},{'pcsx',12},{'playstation',12},{'dreamcast',40},{'mega drive',1},{'genesis',1},{'master system',11},{'game gear',15},{'nintendo entertainment system',7},{'fceumm',7},{'mesen',7},{'saturn',39}}
+local function consoleHint(game)
+  local paths=table.concat({game.exe or '',game.launch_options or ''},' '):lower()
+  for ext in paths:gmatch('%.([%w]+)') do if extensions[ext] then return extensions[ext] end end
+  local text=paths..' '..tostring(game.start_dir or ''):lower()
+  for _,hint in ipairs(hints) do if text:find(hint[1],1,true) then return hint[2] end end
+end
+local function uniqueMatch(items,name,console)
+  local found
+  for _,item in ipairs(items) do
+    local id=tonumber(item.ID or item.GameID)
+    if id and id>0 and titleKey(item.Title)==name and (not console or tonumber(item.ConsoleID)==console) then
+      if found and found~=id then return nil end
+      found=id
+    end
+  end
+  return found
+end
+local function catalog(state,console)
+  local now=os.time();local old=catalogs[console]
+  if not old then old=read(config.path('ra-catalog-'..console..'.json'));catalogs[console]=old end
+  if old and type(old.items)=='table' and now-(tonumber(old.at) or 0)<86400 then return old.items end
+  local data=api(state,'GetGameList','i='..console..'&f=1')
+  if not data then return old and old.items end
+  local items={};for _,v in ipairs(data) do if v.ID and v.Title then items[#items+1]={ID=v.ID,Title=v.Title,ConsoleID=v.ConsoleID or console} end end
+  old={at=now,items=items};catalogs[console]=old
+  if fs.is_directory(dir) then pcall(utils.write_file,fs.join(dir,'ra-catalog-'..console..'.json'),json.encode(old)) end
+  return items
+end
+local function played(state)
+  if state.played and os.time()-state.played.at<300 then return state.played.items end
+  local items,offset={},0
+  repeat
+    local data=api(state,'GetUserCompletionProgress','u='..encode(state.username)..'&c=500&o='..offset)
+    if not data or type(data.Results)~='table' then return state.played and state.played.items end
+    for _,v in ipairs(data.Results) do items[#items+1]=v end
+    offset=offset+#data.Results
+    if #data.Results==0 or offset>=(tonumber(data.Total) or offset) then break end
+  until offset>=10000
+  state.played={at=os.time(),items=items};return items
+end
+-- The API returns UTC dates, without a timezone suffix on this endpoint.
+local function timestamp(value)
+  if type(value)~='string' then return nil end
+  local y,m,d,h,min,s=value:match('^(%d%d%d%d)%-(%d%d)%-(%d%d)[ T](%d%d):(%d%d):(%d%d)')
+  if not y then return nil end
+  y,m,d,h,min,s=tonumber(y),tonumber(m),tonumber(d),tonumber(h),tonumber(min),tonumber(s)
+  if m<3 then y=y-1;m=m+12 end
+  local days=365*y+math.floor(y/4)-math.floor(y/100)+math.floor(y/400)+math.floor((153*(m-3)+2)/5)+d-719469
+  return days*86400+h*3600+min*60+s
+end
+local function convert(game,data)
+  if type(data.Achievements)~='table' then return nil end
+  local items,unlocks={},{};local players=tonumber(data.NumDistinctPlayers or data.NumDistinctPlayersCasual)
+  for _,a in pairs(data.Achievements) do
+    if type(a)=='table' and tonumber(a.ID) and type(a.Title)=='string' and a.Title~='' then
+      local id=tostring(a.ID);local badge=tostring(a.BadgeName or '');local icon=badge:match('^%d+$') and 'https://media.retroachievements.org/Badge/'..badge or nil
+      local awarded=tonumber(a.NumAwarded);local pct=players and players>0 and awarded and math.min(100,math.max(0,100*awarded/players)) or nil
+      items[#items+1]={id=id,name=a.Title,description=a.Description or '',icon=icon and icon..'.png',icon_locked=icon and icon..'_lock.png',global_pct=pct}
+      local earned=timestamp(a.DateEarnedHardcore) or timestamp(a.DateEarned);if earned then unlocks[id]=earned end
+    end
+  end
+  table.sort(items,function(a,b)return a.id<b.id end)
+  if #items>0 then return {appid=string.format('%.0f',game.appid),source='retroachievements',key=tostring(data.ID),title=data.Title,achievements=items,unlocks=unlocks} end
+end
+function M.find(game,account,running)
+  local c=settings(account);if not c.key or not c.username or c.key=='' or c.username=='' then return nil end
+  local state=sessions[account]
+  if not state or state.key~=c.key or state.username~=c.username then state={key=c.key,username=c.username,matches={},progress={}};sessions[account]=state end
+  local name=titleKey(game.name);if name=='' then return nil end
+  local console=consoleHint(game);local cacheKey=name..':'..tostring(console);local now=os.time();local match=state.matches[cacheKey]
+  if not match or now>=match.expires then
+    local list=console and catalog(state,console) or played(state)
+    if not list then return nil end
+    match={id=uniqueMatch(list,name,console),expires=now+300};state.matches[cacheKey]=match
+  end
+  if not match.id then return nil end
+  local progress=state.progress[match.id]
+  if not progress or now-progress.at>=(running and 60 or 300) then
+    local data=api(state,'GetGameInfoAndUserProgress','g='..match.id..'&u='..encode(state.username))
+    if data and tonumber(data.ID)==match.id then progress={data=data,at=now};state.progress[match.id]=progress end
+  end
+  if progress then return convert(game,progress.data) end
+end
+
+-- BEGIN FRONTEND
+local frontend = [==========[
+  let retroSettingsGeneration=0;
+  function removeRetroRow(id){
+    const row=rows.get(id);if(row?.source!=='retroachievements')return false;
+    rows.delete(id);schemaCache.delete(id);runningSessions.delete(id);
+    for(const [key,value] of pinned)if(value.id===id){
+      pinned.delete(key);
+      for(const client of clients)try{
+        const data=client.getQueryState?.(value.key)?.data??client.getQueryCache?.().getAll?.().find(q=>JSON.stringify(q.queryKey)===key)?.state?.data;
+        if(JSON.stringify(data)===value.text)client.removeQueries?.({queryKey:value.key,exact:true});
+      }catch{}
+    }
+    const progress=window.appAchievementProgressCache?.m_achievementProgress?.mapCache;
+    for(const n of [id,id|0]){const old=progress?.get?.(n);if(old?.total===row.achievements.length&&old.unlocked===Object.keys(row.unlocks||{}).length)progress.delete?.(n);}
+    return true;
+  }
+  function clearRetroRows(){
+    retroSettingsGeneration++;
+    for(const id of rows.keys())removeRetroRow(id);
+    scanDue.clear();publishLibraryData();scan(true);
+  }
+  function RetroAchievementsSettings(){
+    const React=window.SP_REACT,h=React.createElement;
+    const user=String((window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.()||'');
+    const [username,setUsername]=React.useState(''),[key,setKey]=React.useState(''),[configured,setConfigured]=React.useState(false),[saving,setSaving]=React.useState(false),[status,setStatus]=React.useState('');
+    React.useEffect(()=>{let active=true;if(user)rpc('GetRetroAchievementsSettings',{account:user}).then(data=>{if(active){setUsername(data?.username||'');setConfigured(data?.configured===true);setKey('');}}).catch(()=>{if(active)setStatus('Could not load RetroAchievements settings.');});return()=>{active=false;};},[user]);
+    async function save(clear=false){
+      setSaving(true);setStatus('');
+      try{const data=await rpc('SaveRetroAchievementsSettings',{payload:JSON.stringify({account:user,username,apiKey:key,clear})});if(!data||data.error)throw Error(data?.error||'Could not save settings.');setUsername(data.username||'');setConfigured(data.configured===true);setKey('');setStatus(clear?'RetroAchievements disabled.':'RetroAchievements settings saved.');clearRetroRows();}catch(e){setStatus(e.message||'Could not save settings.');}finally{setSaving(false);}
+    }
+    const ui=useSettingsUI();
+    return ui.section('RetroAchievements',
+      ui.status('Use RetroAchievements when no other achievement source is available. Find your Web API key in your RetroAchievements account settings.'),
+      ui.button('Open RetroAchievements API settings',{onClick:()=>{try{window.open('https://retroachievements.org/settings?tab=applications','_blank','noopener');}catch{setStatus('Could not open RetroAchievements settings.');}}}),
+      ui.text('Username',username,setUsername),
+      ui.text('Web API key',key,setKey,{type:'password',autoComplete:'off',placeholder:configured?'Saved API key':'Enter your Web API key'}),
+      h('div',{style:formStyles.actions},ui.button('Save',{primary:true,disabled:!user||saving,onClick:()=>save()}),configured?ui.button('Disable',{disabled:saving,onClick:()=>save(true)}):null),
+      ui.status(status,{role:'status'}));
+  }
+]==========]
+-- END FRONTEND
+
+return M
