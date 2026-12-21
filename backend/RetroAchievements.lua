@@ -47,7 +47,9 @@ local function api(state, endpoint, query)
     local parsed,data=pcall(json.decode,res.body)
     if parsed and type(data)=='table' and not data.Error and not data.error then return data end
   end
-  state.retry=os.time()+60 -- Never log a URL containing credentials.
+  state.rateLimited=good and type(res)=='table' and tonumber(res.status)==429
+  local retry=state.rateLimited and type(res.headers)=='table' and tonumber(res.headers['retry-after'] or res.headers['Retry-After'])
+  state.retry=os.time()+math.max(60,retry or 0) -- Never log a URL containing credentials.
 end
 local function titleKey(title)
   local s=tostring(title or ''):lower():gsub('([^:]+),%s*the(%s*:)', 'the %1%2'):gsub('^(.-),%s*the$', 'the %1')
@@ -119,10 +121,86 @@ local function convert(game,data)
   table.sort(items,function(a,b)return a.id<b.id end)
   if #items>0 then return {appid=string.format('%.0f',game.appid),source='retroachievements',key=tostring(data.ID),title=data.Title,achievements=items,unlocks=unlocks} end
 end
-function M.find(game,account,running)
-  local c=settings(account);if not c.key or not c.username or c.key=='' or c.username=='' then return nil end
+local function accountSession(account)
+  local c=settings(account);if type(c.key)~='string' or type(c.username)~='string' or c.key=='' or c.username=='' then return nil end
   local state=sessions[account]
   if not state or state.key~=c.key or state.username~=c.username then state={key=c.key,username=c.username,matches={},progress={}};sessions[account]=state end
+  return state
+end
+local function positiveId(value)
+  local id=tonumber(value)
+  if id and id>0 and id<=2147483647 and id==math.floor(id) then return id end
+end
+local platforms
+local function titleMatch(state,name)
+  local now=os.time()
+  if not platforms or now-platforms.at>=86400 then
+    local data=api(state,'GetConsoleIDs','a=1&g=1')
+    if not data then return nil,'unavailable' end
+    local ids={}
+    for _,item in ipairs(data) do
+      local id=positiveId(item.ID)
+      if id then ids[#ids+1]=id end
+    end
+    if #ids==0 then return nil,'unavailable' end
+    platforms={at=now,ids=ids}
+  end
+  local result,remaining
+  local fetched=0
+  for _,id in ipairs(platforms.ids) do
+    local cached=catalogs[id] or read(config.path('ra-catalog-'..id..'.json'))
+    if cached then catalogs[id]=cached end
+    local fresh=cached and type(cached.items)=='table' and now-(tonumber(cached.at) or 0)<86400
+    if not fresh and fetched<2 then
+      local list=catalog(state,id)
+      fetched=fetched+1
+      cached=catalogs[id]
+      fresh=list and cached and now-(tonumber(cached.at) or 0)<86400
+      if not fresh then return nil,'unavailable' end
+    end
+    if fresh then
+      for _,item in ipairs(cached.items) do
+        local game=positiveId(item.ID)
+        if game and titleKey(item.Title)==name then
+          if result and result~=game then return nil,'ambiguous' end
+          result=game
+        end
+      end
+    else remaining=true end
+  end
+  if remaining then return nil,'pending' end
+  return result,result and 'matched' or 'missing'
+end
+function FindRetroAchievementsByName(account,term)
+  local state=accountSession(account)
+  if not state then return json.encode({state='unconfigured'}) end
+  local name=type(term)=='string' and #term<=300 and titleKey(term) or ''
+  if name=='' then return json.encode({state='missing'}) end
+  state.byName=state.byName or {}
+  local match=state.byName[name]
+  if not match or os.time()>=match.untilAt then
+    local id,status=titleMatch(state,name)
+    if status=='pending' or status=='unavailable' then
+      local wait=state.rateLimited and math.max(0,(state.retry or 0)-os.time())
+      return json.encode({state=wait and wait>0 and 'pending' or status,retryAfter=wait})
+    end
+    match={id=id,status=status,untilAt=os.time()+3600};state.byName[name]=match
+  end
+  if not match.id then return json.encode({state=match.status}) end
+  state.definitions=state.definitions or {}
+  local row=state.definitions[match.id]
+  if not row then
+    local data=api(state,'GetGameExtended','i='..match.id)
+    if not data or tonumber(data.ID)~=match.id then return json.encode({state='unavailable'}) end
+    row=convert({appid=0},data)
+    if not row then return json.encode({state='missing'}) end
+    state.definitions[match.id]=row
+  end
+  return json.encode({state='matched',id=match.id,items=row.achievements})
+end
+function M.find(game,account,running)
+  local state=accountSession(account)
+  if not state then return nil end
   local name=titleKey(game.name);if name=='' then return nil end
   local console=consoleHint(game);local cacheKey=name..':'..tostring(console);local now=os.time();local match=state.matches[cacheKey]
   if not match or now>=match.expires then

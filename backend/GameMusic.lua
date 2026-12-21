@@ -798,14 +798,15 @@ function SaveSettings(settings)
   for _, k in ipairs({"ytDlpPath", "ffmpegPath"}) do
     if value[k] ~= nil and (type(value[k]) ~= "string" or #value[k] > 1024) then return "invalid path" end
   end
-  for _, k in ipairs({"playInBigPicture", "playOnDesktop", "playInBackground"}) do
+  for _, k in ipairs({"playInBigPicture", "playOnDesktop", "playInBackground", "allowUninstalledDownloads"}) do
     if value[k] ~= nil and type(value[k]) ~= "boolean" then return "invalid option" end
   end
   fs.create_directories(root)
   local saved, err = utils.write_file(fs.join(root, "settings.json"), json.encode({
     ytDlpPath=value.ytDlpPath or "", ffmpegPath=value.ffmpegPath or "",
     playInBigPicture=value.playInBigPicture ~= false,
-    playOnDesktop=value.playOnDesktop == true, playInBackground=value.playInBackground == true
+    playOnDesktop=value.playOnDesktop == true, playInBackground=value.playInBackground == true,
+    allowUninstalledDownloads=value.allowUninstalledDownloads == true
   }))
   if not saved then return tostring(err or "could not save settings") end
   return ""
@@ -820,7 +821,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   let selected = null, audio = null, blob = null, generation = 0, delay, interval, connection, ui, closed = false, nextPoll = 0, jobsBusy = false, jobsTimer;
   const pending = new Set();
   const positions = window.__BigPictureGameMusicPositions ||= new Map();
-  let options = {playInBigPicture:true, playOnDesktop:false, playInBackground:false}, playbackAllowed = false, settingsLoaded = false;
+  let options = {playInBigPicture:true, playOnDesktop:false, playInBackground:false, allowUninstalledDownloads:false}, playbackAllowed = false, settingsLoaded = false;
   let nextBackgroundJobs = 0, selectionLostAt = 0;
   const fades = new WeakMap(), streamFailures = new Set(), audioRetryUntil = new Map();
   function fade(element, target, done) {
@@ -1044,7 +1045,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   async function saveSettings(settings) {
     const result = await callBackend('SaveSettings', {settings:JSON.stringify(settings)});
     if (result) throw Error(String(result));
-    options = {...options, ...settings};
+    options = {...options, ...settings, allowUninstalledDownloads:settings.allowUninstalledDownloads===true};
     tick();
   }
   async function toolRequest(action, name) {
@@ -1063,7 +1064,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   async function canDownload(id) {
     const valid = validId(id);
     if (!valid) return false;
-    if (Number(valid) >= 2147483648) return true;
+    if (options.allowUninstalledDownloads === true || Number(valid) >= 2147483648) return true;
     const result = await callBackend('IsSteamGameInstalled', {appid:valid});
     return result === '1' || result === 1 || result === true;
   }
@@ -1073,7 +1074,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     const search=query.trim()||(name?name+' OST':'');
     if (!search) throw Error('Enter a YouTube URL or search term.');
     different=different||!query.trim();
-    if (!await canDownload(id)) throw Error('Music can only be downloaded for installed Steam games or non-Steam games.');
+    if (!await canDownload(id)) throw Error('Enable "Allow music downloads for uninstalled Steam games" in the plugin settings to download music for this game.');
     await request('download', id, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id,query:search,replace:true,different,name:name || id})});
     if (id === selected) stop();
     updateOverlay();
@@ -1220,6 +1221,7 @@ function SettingsPanel() {
   const [yt, setYt] = React.useState(''), [ff, setFf] = React.useState('');
   const [bigPicture, setBigPicture] = React.useState(true);
   const [desktop, setDesktop] = React.useState(false), [background, setBackground] = React.useState(false);
+  const [allowUninstalled, setAllowUninstalled] = React.useState(false);
   const [message, setMessage] = React.useState('');
   const [installing, setInstalling] = React.useState('');
   const [toolMessage, setToolMessage] = React.useState('');
@@ -1236,6 +1238,7 @@ function SettingsPanel() {
         setYt(s.ytDlpPath || ''); setFf(s.ffmpegPath || '');
         setBigPicture(s.playInBigPicture !== false);
         setDesktop(s.playOnDesktop === true); setBackground(s.playInBackground === true);
+        setAllowUninstalled(s.allowUninstalledDownloads === true);
         const current = await api.toolRequest('status');
         if (!mounted.current) return;
         if (current.state === 'working') {
@@ -1287,11 +1290,12 @@ function SettingsPanel() {
       ui.text(label,value,setter,{id:'bgm-path-'+name,placeholder:'Auto-detect',disabled:locked}),
       ui.button(installing===name?'Installing...':'Download latest version',{disabled:locked,onClick:()=>install(name)}));
   }
-  async function save() { if (installBusy.current) return; try { await api.saveSettings({ytDlpPath:yt.trim(),ffmpegPath:ff.trim(),playInBigPicture:bigPicture,playOnDesktop:desktop,playInBackground:background}); setMessage('Music settings saved.'); } catch (e) { setMessage('Could not save music settings: ' + e.message); } }
+  async function save() { if (installBusy.current) return; try { await api.saveSettings({ytDlpPath:yt.trim(),ffmpegPath:ff.trim(),playInBigPicture:bigPicture,playOnDesktop:desktop,playInBackground:background,allowUninstalledDownloads:allowUninstalled}); setMessage('Music settings saved.'); } catch (e) { setMessage('Could not save music settings: ' + e.message); } }
   return h('div',{style:{display:'grid',gap:'12px',minWidth:0}},
     ui.toggle(' Play music in Big Picture',bigPicture,setBigPicture,{disabled:!ready}),
     ui.toggle(' Also play in desktop mode',desktop,setDesktop,{disabled:!ready}),
     ui.toggle(' Play while Steam is in the background',background,setBackground,{disabled:!ready}),
+    ui.toggle('Allow music downloads for uninstalled Steam games',allowUninstalled,setAllowUninstalled,{disabled:!ready}),
     ui.button('Save music settings',{primary:true,disabled:locked,onClick:save}),
     ui.status(message,{role:'status'}),
     h('section',{className:'DialogControlsSection',style:{display:'grid',gap:'12px',minWidth:0}},
