@@ -1,6 +1,6 @@
 # Phalk Non-Steam Library
 
-Phalk Non-Steam Library adds achievement, playtime, metadata, community, and music features to non-Steam games in your Steam library. Most features work with little setup; some achievement sources and game links need to be configured.
+Phalk Non-Steam Library is a **Millennium plugin** that adds achievement, playtime, metadata, community, and music features to non-Steam games in your Steam library. Most features work with little setup; some achievement sources and game links need to be configured.
 
 Steam renders the library and activity views using the data the plugin provides. The plugin also adds settings and game-properties pages, plus a small submenu in the game's context menu. **It does not inject custom CSS into Steam.**
 
@@ -9,6 +9,12 @@ Steam renders the library and activity views using the data the plugin provides.
 - **Community content:** Browse community posts for Steam-linked games, or view IGDB screenshots, artwork, and trailers for games without a Steam link.
 - **Game music:** Play saved music while browsing a game in Big Picture, with optional desktop playback in settings. Preview, replace, redownload, or remove a saved track from the game's properties. The game's context-menu submenu also includes **Redownload Music**.
 - **Windows sign-out:** Choose **Sign out of Windows** from the **Phalk Non-Steam Library** submenu in a game's Big Picture context menu.
+
+<img width="2204" height="1169" alt="image" src="https://github.com/user-attachments/assets/8cf963ab-1bc1-4c78-9156-1e7516d72162" />
+
+<img width="2204" height="1218" alt="image" src="https://github.com/user-attachments/assets/63b860c7-1474-4659-81ff-c088af6bc4bd" />
+
+
 
 ## How it works
 
