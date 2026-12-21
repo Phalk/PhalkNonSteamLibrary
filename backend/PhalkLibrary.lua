@@ -489,12 +489,16 @@ function M.events(game_id)
   for _,event in ipairs(data) do
     local time=tonumber(event.start_time)
     if tonumber(event.id) and type(event.name)=='string' and time and time>0 then
-      local url=type(event.live_stream_url)=='string' and event.live_stream_url or ''
-      if not url:match('^https?://') then url='' end
-      if url=='' then for _,network in ipairs(type(event.event_networks)=='table' and event.event_networks or {}) do
-        if type(network.url)=='string' and network.url:match('^https?://') then url=network.url;break end
-      end end
-      items[#items+1]={id=event.id,name=event.name:sub(1,300),description=type(event.description)=='string' and event.description:sub(1,3000) or '',time=time,url=url:sub(1,2000)}
+      local urls={}
+      if type(event.live_stream_url)=='string' and event.live_stream_url:match('^https?://') then
+        urls[#urls+1]=event.live_stream_url:sub(1,2000)
+      end
+      for _,network in ipairs(type(event.event_networks)=='table' and event.event_networks or {}) do
+        if type(network)=='table' and type(network.url)=='string' and network.url:match('^https?://') then
+          urls[#urls+1]=network.url:sub(1,2000)
+        end
+      end
+      items[#items+1]={id=event.id,name=event.name:sub(1,300),description=type(event.description)=='string' and event.description:sub(1,3000) or '',time=time,url=urls[1] or '',urls=urls}
     end
   end
   return {items=items}
@@ -896,7 +900,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   function watchSelectedShortcut(){
     if(stopped)return;clearTimeout(panelTimer);
-    try{const id=viewedApp();if(lastSelection!==id){lastSelection=id;if(id>=0x80000000){prepareSelected(id,true);const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed(true);}}}
+    try{installActivityLinks();const id=viewedApp();if(lastSelection!==id){lastSelection=id;if(id>=0x80000000){prepareSelected(id,true);const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed(true);}}}
     catch(e){log('Selected shortcut',e);}finally{if(!stopped)panelTimer=setTimeout(watchSelectedShortcut,100);}
   }
   function queryClients() {
@@ -945,15 +949,208 @@ const PluginEntryPointMain = () => ({default: function start() {
     return {m_rtDayBegin:dayBegin,m_rgEvents:sorted,get dayBegin(){return this.m_rtDayBegin;},get allEvents(){return this.m_rgEvents;},get events(){return this.m_rgEvents.filter(e=>{try{return e?.BCanRender?.()??e?.BIsValid?.()??true;}catch{return false;}});},BHasEvents(){return this.events.length>0;},get isValid(){return this.BHasEvents();},GetLatestEventTime(){return this.m_rgEvents[0]?.rtEventTime??dayBegin;},GetEarliestEventTime(){return this.m_rgEvents.at(-1)?.rtEventTime??dayBegin;},SortEvents(){this.m_rgEvents.sort((a,b)=>b.rtEventTime-a.rtEventTime);},AddEvent(e){this.m_rgEvents.push(e);}};
   }
   const localActivityCache=new Map(), igdbEvents=new Map(), igdbEventsInflight=new Map(), igdbEventsRetry=new Map(), igdbHighlights=new Map(), igdbHighlightsInflight=new Map(), igdbHighlightsRetry=new Map();
+  const activityLinkNavigators=new Map();
+  const newsSourceDocuments=new Set();
+  let localNewsModel,newsStore,libraryNewsTracker;
+  const activityNewsHooks=new Map();
+  const newsSourceRoute='steam://openurlforpid/0/';
+  function hookActivityNews(store,key,handler){
+    const original=store[key];
+    if(typeof original!=='function')return;
+    const hook=function(...args){return handler.apply(this,[original,...args]);};
+    store[key]=hook;
+    if(!activityNewsHooks.has(store))activityNewsHooks.set(store,[]);
+    activityNewsHooks.get(store).push(()=>{
+      if(store[key]===hook)store[key]=original;
+    });
+  }
+  function installActivityNewsData(){
+    const store=window.partnerEventStore,tracker=window.libraryEventStore;
+    if(store!==newsStore){
+      for(const restore of activityNewsHooks.get(newsStore)||[])restore();
+      activityNewsHooks.delete(newsStore);
+      newsStore=store;localNewsModel=undefined;
+      if(store){
+        hookActivityNews(store,'GetClanEventModel',function(original,gid){
+          return localNewsModel&&localNewsModel.GID===gid?localNewsModel:original.call(this,gid);
+        });
+        hookActivityNews(store,'LoadAdjacentPartnerEventsByEvent',function(original,event,...args){
+          if(typeof event?.GID==='string'&&event.GID.startsWith('phalk_igdb_'))return Promise.resolve([]);
+          return original.call(this,event,...args);
+        });
+      }
+    }
+    if(tracker!==libraryNewsTracker){
+      for(const restore of activityNewsHooks.get(libraryNewsTracker)||[])restore();
+      activityNewsHooks.delete(libraryNewsTracker);
+      libraryNewsTracker=tracker;
+      if(tracker)for(const key of ['TrackEventShownToUserByGID','TrackEventClickedByUserByGID']){
+        hookActivityNews(tracker,key,function(original,gid,...args){
+          if(typeof gid!=='string'||!gid.startsWith('phalk_igdb_'))return original.call(this,gid,...args);
+        });
+      }
+    }
+  }
+  function newsWebUrl(value){
+    if(typeof value!=='string'||!value.trim())return;
+    try{
+      const url=new URL(value.replaceAll('&amp;','&'));
+      if((url.protocol==='http:'||url.protocol==='https:')&&!url.username&&!url.password)return url;
+    }catch{}
+  }
+  function newsYoutubeId(value){
+    if(typeof value!=='string')return;
+    const url=newsWebUrl(value.startsWith('//')?'https:'+value:value);
+    if(!url)return;
+    const host=url.hostname.replace(/^(?:www|m)\./,'');
+    let id;
+    if(host==='youtu.be')id=url.pathname.split('/')[1];
+    else if(host==='youtube.com'||host==='youtube-nocookie.com'){
+      id=url.pathname==='/watch'?url.searchParams.get('v'):
+        url.pathname.match(/^\/(?:embed|shorts|live)\/([\w-]+)\/?$/)?.[1];
+    }
+    if(typeof id==='string'&&/^[\w-]{11}$/.test(id))return id;
+  }
+  function prepareLocalNews(id,gid,event){
+    if(typeof newsStore?.RegisterClanEvents!=='function')return;
+    const {preview,phalkIgdb:item}=event;
+    const source=(newsWebUrl(item.url)||newsWebUrl(shortcutIgdbDestination(id)))?.href;
+    const description=preview.strSummary;
+    const body=description.replace(/<iframe\b[^>]*\bsrc\s*=\s*(["'])(.*?)\1[^>]*>\s*<\/iframe\s*>/gi,
+      (frame,_quote,url)=>newsYoutubeId(url)?'':frame).trim().replaceAll('[','\\[');
+    const links=[item.url,...Object.values(item.urls||{}),
+      ...(description.match(/(?:https?:)?\/\/[^\s<>"'\[\]()]+/gi)||[]).map(url=>url.replace(/[.,!?;]+$/,''))];
+    const videos=[...new Set(links.map(newsYoutubeId).filter(Boolean))];
+    // The news reader renders its own YouTube player for this BBCode tag.
+    const notes=[body,...videos.map(video=>'[previewyoutube='+video+';full][/previewyoutube]')].filter(Boolean).join('\n\n');
+    // Use Steam's model factory in an isolated store so local IDs never enter
+    // the official event indexes or trigger requests for adjacent announcements.
+    const local=new newsStore.constructor();
+    local.RegisterClanEvents([{
+      gid,appid:0,clan_steamid:String(103582791429521408n+BigInt(id)),
+      event_name:preview.strTitle,event_notes:notes,
+      event_type:12,rtime32_start_time:preview.rtPostTime,published:true,unlisted:true,
+      jsondata:JSON.stringify({localized_subtitle:['IGDB'],read_more_link:source&&newsSourceRoute+source})
+    }]);
+    const model=local.GetClanEventModel(gid);
+    if(!model)return;
+    // Keep the shortcut on the library route only, so the news reader
+    // has no game or clan artwork to show in its header.
+    model.clanSteamID?.SetAccountID?.(0);
+    // Local entries have no Steam announcement to vote on or mark as read.
+    model.AnnouncementGID=undefined;
+    model.bOldAnnouncement=true;
+    return model;
+  }
+  function onNewsSourceClick(event){
+    const link=localNewsModel?.jsondata.read_more_link;
+    if(!link||event.target?.closest?.('a[href]')?.getAttribute('href')!==link)return;
+    const source=newsWebUrl(link.slice(newsSourceRoute.length));
+    if(!source)return;
+    const ui=window.SteamUIStore,store=ui?.WindowStore;
+    const navigator=store?.GetWindowInstanceFromWindow?.(event.currentTarget.defaultView)?.Navigator||
+      store?.MainWindowInstance?.Navigator||ui?.ActiveWindowInstance?.Navigator||window.tempNavStore?.GetNavigator?.();
+    const open=navigator?.type==='desktop'?navigator.SteamWeb:navigator?.ExternalWeb;
+    if(typeof open!=='function')return;
+    // Steam's generic link handler sends this URL through WebChat. Open the
+    // current local item's source directly with the native browser navigator.
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    open.call(navigator,source.href);
+  }
+  function syncNewsSourceDocuments(documents){
+    for(const doc of newsSourceDocuments)if(!documents.has(doc)){
+      doc.removeEventListener('click',onNewsSourceClick,true);
+      newsSourceDocuments.delete(doc);
+    }
+    for(const doc of documents)if(doc&&!newsSourceDocuments.has(doc)){
+      doc.addEventListener('click',onNewsSourceClick,true);
+      newsSourceDocuments.add(doc);
+    }
+  }
+  function installActivityLinks(){
+    installActivityNewsData();
+    const ui=window.SteamUIStore,main=ui?.WindowStore?.MainWindowInstance;
+    const active=ui?.ActiveWindowInstance;
+    const candidates=new Map([[main?.Navigator,main],[active?.Navigator,active||main]]);
+    const fallback=window.tempNavStore?.GetNavigator?.();
+    if(fallback&&!candidates.has(fallback))candidates.set(fallback,active||main);
+    const popupName=ui?.MainInstanceUIMode===4?'SP BPM_uid0':'SP Desktop_uid0';
+    syncNewsSourceDocuments(new Set([
+      main?.BrowserWindow?.document,active?.BrowserWindow?.document,
+      window.g_PopupManager?.GetExistingPopup?.(popupName)?.window?.document,
+      window.document
+    ]));
+    for(const [navigator,restore] of activityLinkNavigators)if(!candidates.has(navigator))restore();
+    for(const [navigator,instance] of candidates){
+      if(typeof navigator?.App!=='function'||activityLinkNavigators.has(navigator))continue;
+      const original=navigator.App,steamWeb=navigator.SteamWeb,externalWeb=navigator.ExternalWeb;
+      const history=()=>instance?.History||window.tempNavStore?.m_history;
+      const selected=()=>Number(history()?.location?.pathname?.match(/\/library\/app\/(\d+)/)?.[1]||viewedApp())>>>0;
+      function app(...args){
+        const id=Number(args[0])>>>0,gid=args[1]?.gidPartnerEvent;
+        const shortcut=selected(),router=history(),location=router?.location;
+        if(typeof gid==='string'&&gid.startsWith('phalk_igdb_'+id+'_')){
+          const days=localActivityCache.get(id)?.value.appActivityByDay||[];
+          for(const day of days){
+            const event=day.allEvents.find(event=>event.announcementGID===gid&&event.phalkIgdb);
+            if(!event)continue;
+            localNewsModel=prepareLocalNews(id,gid,event);
+            if(localNewsModel){
+              if(shortcut===id&&location?.pathname?.startsWith('/library/app/')){
+                return router.replace({...location,state:{...location.state,event_to_show:{appid:id,eventid:gid}}});
+              }
+              return original.apply(this,args);
+            }
+            return;
+          }
+          return;
+        }
+        if(gid&&id&&id===officialApp(shortcut)&&location?.pathname?.startsWith('/library/app/')){
+          // Keep the shortcut route and give Steam's news modal the official AppID.
+          return router.replace({...location,state:{...location.state,event_to_show:{appid:id,eventid:gid}}});
+        }
+        return original.apply(this,args);
+      }
+      function libraryWeb(originalWeb){
+        return function(url,...args){
+          const id=selected(),destination=typeof url==='string'?url.replace(/^steam:\/\/openurl(?:_external|forpid\/0)?\//,''):'';
+          const source=localNewsModel?.jsondata.read_more_link?.slice(newsSourceRoute.length);
+          if(destination&&((source&&newsWebUrl(destination)?.href===source)||
+              id>=0x80000000&&!officialApp(id)&&destination===shortcutIgdbDestination(id))){
+            if(navigator.type!=='desktop')return externalWeb?.call(this,destination);
+            return steamWeb?.call(this,destination);
+          }
+          return originalWeb.call(this,url,...args);
+        };
+      }
+      const openSteamWeb=typeof steamWeb==='function'?libraryWeb(steamWeb):steamWeb;
+      const openExternalWeb=typeof externalWeb==='function'?libraryWeb(externalWeb):externalWeb;
+      navigator.App=app;navigator.SteamWeb=openSteamWeb;navigator.ExternalWeb=openExternalWeb;
+      activityLinkNavigators.set(navigator,()=>{
+        if(navigator.App===app)navigator.App=original;
+        if(navigator.SteamWeb===openSteamWeb)navigator.SteamWeb=steamWeb;
+        if(navigator.ExternalWeb===openExternalWeb)navigator.ExternalWeb=externalWeb;
+        activityLinkNavigators.delete(navigator);
+      });
+    }
+  }
+  function restoreActivityLinks(){
+    syncNewsSourceDocuments(new Set());
+    for(const restore of activityLinkNavigators.values())restore();
+    for(const hooks of activityNewsHooks.values())for(const restore of hooks)restore();
+    activityNewsHooks.clear();
+    localNewsModel=undefined;newsStore=undefined;libraryNewsTracker=undefined;
+  }
   async function fetchIgdbEvents(id,link){
     if(!link?.igdb_id||link.steam_appid||officialApp(id))return;
     const key=igdbPrefix+'events.'+String(link.igdb_id),memory=igdbEvents.get(id),prior=String(memory?.game)===String(link.igdb_id)?memory:cacheRead(key);
-    if(prior&&String(prior.game)===String(link.igdb_id)){if(igdbEvents.get(id)!==prior){igdbEvents.set(id,prior);localActivityCache.delete(id);publishNativeActivity?.(id);publishLibraryData();}if(Date.now()-prior.at<cacheDay)return;}
+    if(prior&&String(prior.game)===String(link.igdb_id)){if(igdbEvents.get(id)!==prior){igdbEvents.set(id,prior);localActivityCache.delete(id);publishNativeActivity?.(id);publishLibraryData();}if(prior.withUrls&&Date.now()-prior.at<cacheDay)return;}
     if(igdbEventsInflight.has(id)||Date.now()<(igdbEventsRetry.get(id)||0))return;
     igdbEventsRetry.set(id,Date.now()+300000);
     const fingerprint=String(link.igdb_id),task=rpc('GetIgdbEvents',{game_id:Number(link.igdb_id)}).then(result=>{
       const current=linked(id);if(result?.error){log('IGDB feed',result.error);return;}if(stopped||!current||current.steam_appid||String(current.igdb_id)!==fingerprint||!result?.items||typeof result.items!=='object')return;
-      const entry={at:Date.now(),game:fingerprint,items:itemsOf(result)};igdbEvents.set(id,entry);cacheWrite(key,entry);localActivityCache.delete(id);publishNativeActivity?.(id);publishLibraryData();
+      const entry={at:Date.now(),game:fingerprint,items:itemsOf(result),withUrls:true};igdbEvents.set(id,entry);cacheWrite(key,entry);localActivityCache.delete(id);publishNativeActivity?.(id);publishLibraryData();
     }).catch(e=>log('IGDB events',e)).finally(()=>igdbEventsInflight.delete(id));
     igdbEventsInflight.set(id,task);return task;
   }
@@ -1953,7 +2150,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     if (panels && panels[pluginName]===settingsPanel) delete panels[pluginName];
     settingsPanel=undefined;
   }
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),formStyles,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearMusicMenus();menuOrderPatch?.unpatch?.();menuOrderPatch=undefined;clearTimeout(runningTimer);runningSessions.clear();clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);activityDispose?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),formStyles,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearMusicMenus();menuOrderPatch?.unpatch?.();menuOrderPatch=undefined;clearTimeout(runningTimer);runningSessions.clear();clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
   log('Standalone frontend started');
