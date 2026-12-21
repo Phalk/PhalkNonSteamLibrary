@@ -1014,7 +1014,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   function refreshOfficialIcons(available){
     if(stopped)return;
     const id=viewedApp(),row=rows.get(id);if(!row||!row.achievements.length)return;
-    const native=row.source==='retroachievements'?undefined:officialApp(id),record=getOfficial(native),old=schemaCache.get(id);
+    const native=row.source==='ra-template'?undefined:officialApp(id),record=getOfficial(native),old=schemaCache.get(id);
     if(old&&(old.native!==native||old.official!==record))publishOfficialRow(id,available||queryClients());
     if(!native||officialInflight.has(native)||Date.now()<(officialRetry.get(native)||0))return;
     if(record&&Date.now()-record.at<(record.hasIcons?7*86400000:3600000))return;
@@ -1130,7 +1130,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       achievements[key]={internal_key:key,unlocked:earned,unlock_time:time};
       const icon=achievementIcon(a.icon), lockedIcon=achievementIcon(a.icon_locked);
       const fallback=!(icon||lockedIcon);
-      const fallbackSource=gameIconUrl||((row.source==='ra-template'||row.source==='retroachievements')?retroFallbackIcon:undefined);
+      const fallbackSource=gameIconUrl||(row.source==='ra-template'?retroFallbackIcon:undefined);
       const name=matchName(a.name),steam=official?.byId.get(apiKey(a.id))||(localNames?.get(name)===a?official?.byName.get(name):undefined);
       return {internal_key:key,api_name:a.id,name:a.name,description:a.description||'',hidden:!!a.hidden,archived:false,icon_achieved:steam?.icon||icon||lockedIcon||(fallback?fallbackIcon(id,a.global_pct,false,fallbackSource):undefined),icon_unachieved:steam?.locked||lockedIcon||icon||(fallback?fallbackIcon(id,a.global_pct,true,fallbackSource):undefined),groupid:0};
     });
@@ -1138,7 +1138,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     return {schema:{appid:id,language:'english',groups:list.length?[{id:0,archived:false,developeronly:false,ispublic:true,dlcappid:0,order:-1,achievements:schema}]:[],schema_hash:0,schema_version:0},percentages:{percentages},user:{appid:id,steamid,achievements,groups:{0:{groupid:0,is_achievable:list.length>0,completed_achievements:unlocked,is_completed:done,time_completed:done&&latest||undefined}},schema_hash:0},unlocked,total:list.length};
   }
   function compiledRow(id,user,row){
-    const native=['retroachievements','ra-template'].includes(row.source)?undefined:officialApp(id),official=getOfficial(native);
+    const native=row.source==='ra-template'?undefined:officialApp(id),official=getOfficial(native);
     const old=schemaCache.get(id), needsIcon=old?.row===row?old.needsIcon:row.achievements.some(a=>a&&!achievementIcon(a.icon)&&!achievementIcon(a.icon_locked));
     const icon=needsIcon?gameIcon(id):undefined;
     if(old?.row===row&&old.user===user&&old.icon===icon&&old.native===native&&old.official===official)return old;
@@ -1237,12 +1237,6 @@ const PluginEntryPointMain = () => ({default: function start() {
     const row=cacheRead(manualRowKey(account,id))||cacheRead(rowKey(account,id))?.row;
     if((Number(row?.appid)>>>0)!==id)return;
     if(row?.source==='manual'){
-      if(id===70&&row.achievements?.some(item=>item.id?.startsWith('ra:'))){
-        // Re-run the Half-Life match, retaining only its manual unlock dates.
-        const detached={appid:String(id),source:'legacy-manual',manualOptIn:row.manualOptIn,unlocks:row.unlocks};
-        cacheWrite(manualRowKey(account,id),detached);
-        return detached;
-      }
       return {...row,source:'legacy-manual'};
     }
     if(row?.source==='legacy-manual')return row;
@@ -1331,7 +1325,6 @@ const PluginEntryPointMain = () => ({default: function start() {
       localTemplates.set(id,template);
       if(!previous||!sameRow(previous,template))manualLookups.delete(id);
       const current=rows.get(id);
-      if(current?.source==='retroachievements')removeRetroRow(id);
       if(current?.source==='phalk-local'||isManualRow(current)&&current.source!=='local-template')unpublishManualRow(id,true);
       if(rows.get(id)?.source==='local-progress')rows.delete(id);
       if(template.manualOptIn&&!sameRow(rows.get(id),template))return saveManualRow(id,template);
@@ -1349,7 +1342,6 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(row.source==='local-progress'){
       const current=rows.get(id);
       if(current?.source==='local-progress')return false;
-      if(current?.source==='retroachievements')removeRetroRow(id);
       unpublishManualRow(id,true);
       rows.set(id,row);
       return true;
@@ -1375,14 +1367,14 @@ const PluginEntryPointMain = () => ({default: function start() {
     manualLookups.set(id,record);
     record.task=Promise.resolve().then(async()=>{
       const row=rows.get(id);
-      if(row&&!isManualRow(row)&&row.source!=='retroachievements')return {state:'other'};
+      if(row&&!isManualRow(row))return {state:'other'};
       const saved=savedManualRow(id);
       if(id<0x80000000){
         const allowed=await steamManualStatus(id);
         if(allowed!==true)return {state:allowed===false?'official':'unavailable'};
       }
       if(record.interactive||id<0x80000000&&!row){
-        const local=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:[String(id)],skipRetro:true,includeInstalled:true,force:record.interactive})});
+        const local=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:[String(id)],includeInstalled:true,force:record.interactive})});
         if(!current()||!Array.isArray(local))return {state:'unavailable'};
         const found=local.find(item=>(Number(item?.appid)>>>0)===id);
         if(found){
@@ -1400,7 +1392,6 @@ const PluginEntryPointMain = () => ({default: function start() {
         if(steam?.achievements.length){
           if(!current())return {state:'unavailable'};
           if(rows.get(id)?.source==='ra-template')unpublishManualRow(id);
-          if(rows.get(id)?.source==='retroachievements')removeRetroRow(id);
           const ids=new Set(steam.achievements.map(item=>item.id));
           return {state:'matched',row:{...steam,manualOptIn:saved?.source==='steam-template'&&saved.manualOptIn===true,
             unlocks:saved?.source==='steam-template'?Object.fromEntries(Object.entries(saved.unlocks||{}).filter(([id])=>ids.has(id))):{}}};
@@ -1420,7 +1411,6 @@ const PluginEntryPointMain = () => ({default: function start() {
         const resolved={appid:String(id),source:'ra-template',key:String(result.id),steamApp:officialApp(id),title,manualEligible:true,
           manualOptIn:saved?.manualOptIn!==false,achievements,
           unlocks:Object.fromEntries(Object.entries(saved?.unlocks||{}).filter(([id])=>ids.has(id)))};
-        if(rows.get(id)?.source==='retroachievements')removeRetroRow(id);
         if(!saveManualRow(id,resolved,user))return {state:'unavailable'};
         return {state:'matched',row:resolved};
       }
@@ -1449,7 +1439,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(row?.source==='local-progress'){
       return ui.section('Manual Achievements',ui.status('A local progress file was detected. Manual achievements are disabled.'));
     }
-    if(row&&!isManualRow(row)&&row.source!=='retroachievements'){
+    if(row&&!isManualRow(row)){
       return ui.section('Manual Achievements',ui.status(row.source==='phalk-local'?
         'This game uses its local progress file.':'This game already has achievements from another source.'));
     }
@@ -1565,7 +1555,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     const x=a.unlocks||{},y=b.unlocks||{};return Object.keys(x).length===Object.keys(y).length&&Object.keys(y).every(k=>Object.hasOwn(x,k)&&x[k]===y[k]);
   }
   function rowKey(user,id){return rowPrefix+user+'.'+id;}
-  function persistRow(user,id,row){if(row?.source==='retroachievements'){if(user&&id>=0x80000000&&row?.achievements?.length)try{localStorage.setItem(templateCachePrefix+'retro:'+user+'.'+id,JSON.stringify({at:Date.now(),source:row.source,items:row.achievements}));}catch{}try{localStorage.removeItem(rowKey(user,id));}catch{}return;}if(user&&id>=0x80000000&&row?.achievements?.length)cacheWrite(rowKey(user,id),{at:Date.now(),row});}
+  function persistRow(user,id,row){if(user&&id>=0x80000000&&row?.achievements?.length)cacheWrite(rowKey(user,id),{at:Date.now(),row});}
   function migrateRows(user,apps){
     const key='PhalkLocalAchievements.rows.v1.'+user,old=cacheRead(key);
     if(!Array.isArray(old?.rows))return;
@@ -1596,7 +1586,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   function prepareSelected(id=viewedApp(),silent=false){
     const apps=window.appStore?.m_mapApps,user=(window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.();
     if(!apps?.size||!user)return;
-    if(account!==user){for(const id of rows.keys()){unpublishManualRow(id,id<0x80000000);removeRetroRow(id);}retroSettingsGeneration++;runningSessions.clear();rows.clear();pinned.clear();schemaCache.clear();scanDue.clear();restoredRows.clear();activityAttempted.clear();localTemplates.clear();account=user;selectedScan=undefined;migrateRows(user,apps);}
+    if(account!==user){for(const id of rows.keys())unpublishManualRow(id,id<0x80000000);retroSettingsGeneration++;runningSessions.clear();rows.clear();pinned.clear();schemaCache.clear();scanDue.clear();restoredRows.clear();activityAttempted.clear();localTemplates.clear();account=user;selectedScan=undefined;migrateRows(user,apps);}
     if(id>0&&id<0x80000000&&savedManualRow(id)?.manualOptIn){
       const check=steamManualChecks.get(id);
       if(!check?.pending&&(!check||Date.now()>=check.until)){
@@ -1665,7 +1655,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     const ids=[...new Set([...apps].map(([key,app])=>Number(app?.appid??key)>>>0))]
       .filter(id=>id>=0x80000000);
     function candidate(id,row) {
-      if (row?.source==='retroachievements' || row?.manualEligible===true || !Array.isArray(row?.achievements)) return;
+      if (row?.manualEligible===true || !Array.isArray(row?.achievements)) return;
       const items=row.achievements.filter(item=>item?.id&&item.name&&!item.hidden);
       if (items.length) return {id,row,items};
     }
@@ -1717,15 +1707,12 @@ const PluginEntryPointMain = () => ({default: function start() {
       for(const id of tracked)if(!runningSessions.has(id))runningSessions.set(id,{});
       const sessions=new Map(tracked.map(id=>[id,runningSessions.get(id)]));
       busy=true;
-      const retroGeneration=retroSettingsGeneration;
       try{
-        const result=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:ids.map(String),running:true,skipRetro:true,includeInstalled:true})});
+        const result=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:ids.map(String),running:true,includeInstalled:true})});
         if(stopped||account!==user||(window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.()!==user||!Array.isArray(result))return;
-        const active=runningShortcuts(true),toasts=[],found=new Set();let changed=false;
+        const active=runningShortcuts(true),toasts=[];let changed=false;
         for(const row of result){const id=Number(row?.appid)>>>0,session=sessions.get(id);
-          if(row?.source==='retroachievements'&&retroGeneration!==retroSettingsGeneration)continue;
           if(!session||session!==runningSessions.get(id)||!active.has(id)||!row)continue;
-          found.add(id);
           changed=observeLocalAchievementSource(id,row)||changed;
           if(row.source==='local-template'||row.source==='local-progress'||!row.achievements?.length)continue;
           for(const a of observeRunningRow(id,row,session)){
@@ -1734,7 +1721,6 @@ const PluginEntryPointMain = () => ({default: function start() {
           if(!sameRow(rows.get(id),row)){rows.set(id,row);persistRow(user,id,row);changed=true;}
           scanDue.set(String(id),Date.now()+60000);
         }
-        if(retroGeneration===retroSettingsGeneration)for(const id of ids)if(active.has(id)&&!found.has(id))changed=removeRetroRow(id)||changed;
         if(changed){clearTimeout(nativeTimer);updateNative();publishLibraryData();}
         for(const args of toasts)notifyUnlock(...args);
       }finally{busy=false;}
@@ -1771,26 +1757,26 @@ const PluginEntryPointMain = () => ({default: function start() {
       }
       if(hydrated){clearTimeout(nativeTimer);updateNative();publishLibraryData();}
       if(!batch.length){delay=2000;return;}
-      attemptedBatch=batch;attemptedAccount=user;const started=Date.now(),retroGeneration=retroSettingsGeneration;
-      const data=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:batch,skipRetro:true,includeInstalled:true,force:force===true,running:running.has(candidate)&&batch.includes(selected)})});
+      attemptedBatch=batch;attemptedAccount=user;const started=Date.now();
+      const data=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:batch,includeInstalled:true,force:force===true,running:running.has(candidate)&&batch.includes(selected)})});
       if(stopped||account!==user)return;
       if (!Array.isArray(data)) { console.warn('[PhalkLocalAchievements] invalid scanner response');return; }
       const found=new Set();let count=0;
       for(const row of data){
-        if(!row||(row.source==='retroachievements'&&retroGeneration!==retroSettingsGeneration))continue;
+        if(!row)continue;
         const id=Number(row.appid)>>>0;
         if(!batch.includes(String(id)))continue;
         found.add(String(id));
         if(observeLocalAchievementSource(id,row))count++;
-        if(!row.achievements?.length||row.source==='retroachievements'&&isManualRow(rows.get(id)))continue;
-        if(['phalk-local','gog','epic','retroachievements'].includes(row.source)){
+        if(!row.achievements?.length)continue;
+        if(['phalk-local','gog','epic'].includes(row.source)){
           persistRow(user,id,row);
           if(!sameRow(rows.get(id),row)){rows.set(id,row);count++;}
         }
       }
       const selectedId=Number(selected)>>>0;
       if(batch.includes(selected)&&!found.has(selected)&&!rows.has(selectedId))manualTemplate(selectedId);
-      if(retroGeneration===retroSettingsGeneration)for(const id of batch){if(!found.has(id)&&removeRetroRow(Number(id)))count++;scanDue.set(id,Date.now()+(localTemplates.has(Number(id))?10000:found.has(id)?60000:300000));}
+      for(const id of batch)scanDue.set(id,Date.now()+(localTemplates.has(Number(id))?10000:found.has(id)?60000:300000));
       log('Scanned',batch.length,'shortcuts in',Date.now()-started,'ms; changed',count);
       if(count){clearTimeout(nativeTimer);updateNative();publishLibraryData();}
       delay=2000;
@@ -1804,23 +1790,12 @@ const PluginEntryPointMain = () => ({default: function start() {
 // BEGIN: RetroAchievements / Account settings and fallback progress
 // ================================================================
   let retroSettingsGeneration=0;
-  function removeRetroRow(id){
-    const row=rows.get(id);if(row?.source!=='retroachievements')return false;
-    rows.delete(id);schemaCache.delete(id);runningSessions.delete(id);
-    for(const [key,value] of pinned)if(value.id===id){
-      pinned.delete(key);
-      for(const client of clients)try{
-        const data=client.getQueryState?.(value.key)?.data??client.getQueryCache?.().getAll?.().find(q=>JSON.stringify(q.queryKey)===key)?.state?.data;
-        if(JSON.stringify(data)===value.text)client.removeQueries?.({queryKey:value.key,exact:true});
-      }catch{}
-    }
-    const progress=window.appAchievementProgressCache?.m_achievementProgress?.mapCache;
-    for(const n of [id,id|0]){const old=progress?.get?.(n);if(old?.total===row.achievements.length&&old.unlocked===Object.keys(row.unlocks||{}).length)progress.delete?.(n);}
-    return true;
-  }
   function clearRetroRows(){
     retroSettingsGeneration++;
-    for(const id of rows.keys())removeRetroRow(id);
+    for(const [id,row] of rows)if(row.source==='ra-template'){
+      unpublishManualRow(id);
+      restoredRows.add(id);
+    }
     scanDue.clear();publishLibraryData();scan(true);
   }
   function RetroAchievementsSettings(){

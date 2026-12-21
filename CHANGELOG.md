@@ -1,0 +1,12 @@
+# Changelog
+
+## 0.0.3
+
+- Added manual achievements from a local `achievements.json` for shortcuts and installed Steam games without official achievements.
+
+## 0.0.2
+
+- Opened news in Steam's native popup with YouTube embeds and source links.
+- Added manual achievements for Steam games without official achievements, with automatic RetroAchievements matching by title.
+- Added Remove Music to Big Picture and blocked automatic redownloads for removed tracks.
+- Added an opt-in to download music for uninstalled Steam games.

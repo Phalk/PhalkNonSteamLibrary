@@ -2,7 +2,6 @@ local millennium = require('millennium')
 local utils = require('utils')
 local fs = require('fs')
 local json = require('json')
-local M = {}
 
 local config=require('phalk_config')
 local dir=config.dir
@@ -55,25 +54,6 @@ local function titleKey(title)
   local s=tostring(title or ''):lower():gsub('([^:]+),%s*the(%s*:)', 'the %1%2'):gsub('^(.-),%s*the$', 'the %1')
   return (s:gsub('[^%w\128-\255]',''))
 end
-local extensions={nes=7,fc=7,sfc=3,smc=3,gb=4,gbc=6,gba=5,n64=2,z64=2,v64=2,nds=18,gen=1,md=1,sms=11,gg=15,pce=8,a26=25,a78=51,lynx=13,rvz=16,gcm=16}
-local hints={{'snes',3},{'super nintendo',3},{'super famicom',3},{'snes9x',3},{'bsnes',3},{'nintendo 64',2},{'mupen64',2},{'project64',2},{'game boy advance',5},{'mgba',5},{'game boy color',6},{'game boy',4},{'nintendo ds',18},{'melonds',18},{'desmume',18},{'gamecube',16},{'playstation 2',21},{'pcsx2',21},{'playstation portable',41},{'ppsspp',41},{'duckstation',12},{'pcsx',12},{'playstation',12},{'dreamcast',40},{'mega drive',1},{'genesis',1},{'master system',11},{'game gear',15},{'nintendo entertainment system',7},{'fceumm',7},{'mesen',7},{'saturn',39}}
-local function consoleHint(game)
-  local paths=table.concat({game.exe or '',game.launch_options or ''},' '):lower()
-  for ext in paths:gmatch('%.([%w]+)') do if extensions[ext] then return extensions[ext] end end
-  local text=paths..' '..tostring(game.start_dir or ''):lower()
-  for _,hint in ipairs(hints) do if text:find(hint[1],1,true) then return hint[2] end end
-end
-local function uniqueMatch(items,name,console)
-  local found
-  for _,item in ipairs(items) do
-    local id=tonumber(item.ID or item.GameID)
-    if id and id>0 and titleKey(item.Title)==name and (not console or tonumber(item.ConsoleID)==console) then
-      if found and found~=id then return nil end
-      found=id
-    end
-  end
-  return found
-end
 local function catalog(state,console)
   local now=os.time();local old=catalogs[console]
   if not old then old=read(config.path('ra-catalog-'..console..'.json'));catalogs[console]=old end
@@ -85,46 +65,23 @@ local function catalog(state,console)
   if fs.is_directory(dir) then pcall(utils.write_file,fs.join(dir,'ra-catalog-'..console..'.json'),json.encode(old)) end
   return items
 end
-local function played(state)
-  if state.played and os.time()-state.played.at<300 then return state.played.items end
-  local items,offset={},0
-  repeat
-    local data=api(state,'GetUserCompletionProgress','u='..encode(state.username)..'&c=500&o='..offset)
-    if not data or type(data.Results)~='table' then return state.played and state.played.items end
-    for _,v in ipairs(data.Results) do items[#items+1]=v end
-    offset=offset+#data.Results
-    if #data.Results==0 or offset>=(tonumber(data.Total) or offset) then break end
-  until offset>=10000
-  state.played={at=os.time(),items=items};return items
-end
--- The API returns UTC dates, without a timezone suffix on this endpoint.
-local function timestamp(value)
-  if type(value)~='string' then return nil end
-  local y,m,d,h,min,s=value:match('^(%d%d%d%d)%-(%d%d)%-(%d%d)[ T](%d%d):(%d%d):(%d%d)')
-  if not y then return nil end
-  y,m,d,h,min,s=tonumber(y),tonumber(m),tonumber(d),tonumber(h),tonumber(min),tonumber(s)
-  if m<3 then y=y-1;m=m+12 end
-  local days=365*y+math.floor(y/4)-math.floor(y/100)+math.floor(y/400)+math.floor((153*(m-3)+2)/5)+d-719469
-  return days*86400+h*3600+min*60+s
-end
-local function convert(game,data)
+local function definitions(data)
   if type(data.Achievements)~='table' then return nil end
-  local items,unlocks={},{};local players=tonumber(data.NumDistinctPlayers or data.NumDistinctPlayersCasual)
+  local items={};local players=tonumber(data.NumDistinctPlayers or data.NumDistinctPlayersCasual)
   for _,a in pairs(data.Achievements) do
     if type(a)=='table' and tonumber(a.ID) and type(a.Title)=='string' and a.Title~='' then
       local id=tostring(a.ID);local badge=tostring(a.BadgeName or '');local icon=badge:match('^%d+$') and 'https://media.retroachievements.org/Badge/'..badge or nil
       local awarded=tonumber(a.NumAwarded);local pct=players and players>0 and awarded and math.min(100,math.max(0,100*awarded/players)) or nil
       items[#items+1]={id=id,name=a.Title,description=a.Description or '',icon=icon and icon..'.png',icon_locked=icon and icon..'_lock.png',global_pct=pct}
-      local earned=timestamp(a.DateEarnedHardcore) or timestamp(a.DateEarned);if earned then unlocks[id]=earned end
     end
   end
   table.sort(items,function(a,b)return a.id<b.id end)
-  if #items>0 then return {appid=string.format('%.0f',game.appid),source='retroachievements',key=tostring(data.ID),title=data.Title,achievements=items,unlocks=unlocks} end
+  if #items>0 then return items end
 end
 local function accountSession(account)
   local c=settings(account);if type(c.key)~='string' or type(c.username)~='string' or c.key=='' or c.username=='' then return nil end
   local state=sessions[account]
-  if not state or state.key~=c.key or state.username~=c.username then state={key=c.key,username=c.username,matches={},progress={}};sessions[account]=state end
+  if not state or state.key~=c.key or state.username~=c.username then state={key=c.key,username=c.username};sessions[account]=state end
   return state
 end
 local function positiveId(value)
@@ -188,55 +145,25 @@ function FindRetroAchievementsByName(account,term)
   end
   if not match.id then return json.encode({state=match.status}) end
   state.definitions=state.definitions or {}
-  local row=state.definitions[match.id]
-  if not row then
+  local items=state.definitions[match.id]
+  if not items then
     local data=api(state,'GetGameExtended','i='..match.id)
     if not data or tonumber(data.ID)~=match.id then return json.encode({state='unavailable'}) end
-    row=convert({appid=0},data)
-    if not row then return json.encode({state='missing'}) end
-    state.definitions[match.id]=row
+    items=definitions(data)
+    if not items then return json.encode({state='missing'}) end
+    state.definitions[match.id]=items
   end
-  return json.encode({state='matched',id=match.id,items=row.achievements})
+  return json.encode({state='matched',id=match.id,items=items})
 end
-function M.find(game,account,running)
-  local state=accountSession(account)
-  if not state then return nil end
-  local name=titleKey(game.name);if name=='' then return nil end
-  local console=consoleHint(game);local cacheKey=name..':'..tostring(console);local now=os.time();local match=state.matches[cacheKey]
-  if not match or now>=match.expires then
-    local list=console and catalog(state,console) or played(state)
-    if not list then return nil end
-    match={id=uniqueMatch(list,name,console),expires=now+300};state.matches[cacheKey]=match
-  end
-  if not match.id then return nil end
-  local progress=state.progress[match.id]
-  if not progress or now-progress.at>=(running and 60 or 300) then
-    local data=api(state,'GetGameInfoAndUserProgress','g='..match.id..'&u='..encode(state.username))
-    if data and tonumber(data.ID)==match.id then progress={data=data,at=now};state.progress[match.id]=progress end
-  end
-  if progress then return convert(game,progress.data) end
-end
-
 -- BEGIN FRONTEND
 local frontend = [==========[
   let retroSettingsGeneration=0;
-  function removeRetroRow(id){
-    const row=rows.get(id);if(row?.source!=='retroachievements')return false;
-    rows.delete(id);schemaCache.delete(id);runningSessions.delete(id);
-    for(const [key,value] of pinned)if(value.id===id){
-      pinned.delete(key);
-      for(const client of clients)try{
-        const data=client.getQueryState?.(value.key)?.data??client.getQueryCache?.().getAll?.().find(q=>JSON.stringify(q.queryKey)===key)?.state?.data;
-        if(JSON.stringify(data)===value.text)client.removeQueries?.({queryKey:value.key,exact:true});
-      }catch{}
-    }
-    const progress=window.appAchievementProgressCache?.m_achievementProgress?.mapCache;
-    for(const n of [id,id|0]){const old=progress?.get?.(n);if(old?.total===row.achievements.length&&old.unlocked===Object.keys(row.unlocks||{}).length)progress.delete?.(n);}
-    return true;
-  }
   function clearRetroRows(){
     retroSettingsGeneration++;
-    for(const id of rows.keys())removeRetroRow(id);
+    for(const [id,row] of rows)if(row.source==='ra-template'){
+      unpublishManualRow(id);
+      restoredRows.add(id);
+    }
     scanDue.clear();publishLibraryData();scan(true);
   }
   function RetroAchievementsSettings(){
@@ -260,4 +187,4 @@ local frontend = [==========[
 ]==========]
 -- END FRONTEND
 
-return M
+return true
