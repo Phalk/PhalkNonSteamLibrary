@@ -770,23 +770,7 @@ function ToolRPC(payload)
   return json.encode(success and result or {error=tostring(result)})
 end
 function IsSteamGameInstalled(appid)
-  if type(appid) ~= "string" or not appid:match("^%d+$") or #appid > 10 then return "0" end
-  local n = tonumber(appid)
-  if not n or n <= 0 or n >= 2147483648 then return "0" end
-  local root_path = millennium.steam_path()
-  local libraries = { root_path }
-  local text = utils.read_file(fs.join(root_path, "steamapps", "libraryfolders.vdf")) or ""
-  for path in text:gmatch('"path"%s*"([^"]+)"') do
-    libraries[#libraries + 1] = path:gsub("\\\\", "\\")
-  end
-  for _, path in ipairs(libraries) do
-    local manifest = utils.read_file(fs.join(path, "steamapps", "appmanifest_" .. appid .. ".acf"))
-    if manifest then
-      local flags = tonumber(manifest:match('"StateFlags"%s*"(%d+)"')) or 0
-      if math.floor(flags / 4) % 2 == 1 then return "1" end
-    end
-  end
-  return "0"
+  return require('platform').steam_installation(appid) and '1' or '0'
 end
 function GetSettings()
   return utils.read_file(fs.join(root, "settings.json")) or "{}"

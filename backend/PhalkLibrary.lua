@@ -100,6 +100,26 @@ function M.join(...)
   return table.concat(out, "/")
 end
 
+function M.steam_installation(appid)
+  if type(appid)~='string' or not appid:match('^%d+$') or #appid>10 then return end
+  local id=tonumber(appid)
+  if not id or id<=0 or id>=2147483648 then return end
+  local utils=require('utils')
+  local root=require('millennium').steam_path()
+  local libraries={root}
+  local folders=utils.read_file(M.join(root,'steamapps','libraryfolders.vdf')) or ''
+  for path in folders:gmatch('"path"%s*"([^"]+)"') do libraries[#libraries+1]=path:gsub('\\\\','\\') end
+  for _,path in ipairs(libraries) do
+    local manifest=utils.read_file(M.join(path,'steamapps','appmanifest_'..appid..'.acf'))
+    local flags=manifest and tonumber(manifest:match('"StateFlags"%s*"(%d+)"')) or 0
+    if math.floor(flags/4)%2==1 then
+      local folder=manifest:match('"installdir"%s*"([^"]+)"')
+      local directory=folder and folder~='.' and folder~='..' and not folder:find('[/\\:]') and M.join(path,'steamapps','common',folder)
+      return {directory=directory or nil,name=manifest:match('"name"%s*"([^"]+)"')}
+    end
+  end
+end
+
 -- ---------------------------------------------------------------------------------------------------------------------
 -- Finding a file whose spelling we do not know (Linux is case sensitive; emulators differ in folder names and roots)
 -- ---------------------------------------------------------------------------------------------------------------------
@@ -1254,7 +1274,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       const id=Number(appid)>>>0;
       if(id<0x80000000){
         const current=old.call(this,appid,...args);
-        if(!isManualRow(rows.get(id))){
+        if(!isManualRow(rows.get(id))&&rows.get(id)?.source!=='phalk-local'){
           if(!published.has(id))return current;
           const base=originalEntries.get(id);
           if(this.m_mapAppActivity?.get(id)===published.get(id)){
@@ -1284,7 +1304,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(map?.set&&current!==value){map.set(id,value);published.set(id,value);}return value;
     }
     store.GetAppActivity=patched;
-    publishNativeActivity=id=>{const key=Number(id)>>>0;if(key>=0x80000000||isManualRow(rows.get(key))||published.has(key))try{patched.call(store,id);}catch(e){log('Activity publish',e);}};
+    publishNativeActivity=id=>{const key=Number(id)>>>0;if(key>=0x80000000||isManualRow(rows.get(key))||rows.get(key)?.source==='phalk-local'||published.has(key))try{patched.call(store,id);}catch(e){log('Activity publish',e);}};
     for(const name of ['FetchLatestActivity','FetchLatestActivityFromServer','FetchActivityHistory','RequestRestoreActivity','RestoreActivity','MergeLatestActivityFromServer','MergeActivityHistory','SaveActivity']){const fn=store[name];if(typeof fn!=='function')continue;const wrapper=function(appid,...args){const id=Number(appid)>>>0;if(id<0x80000000)return fn.call(this,appid,...args);const native=officialApp(id);return native&&name!=='SaveActivity'?fn.call(this,native,...args):Promise.resolve();};store[name]=wrapper;guards.push([name,fn,wrapper]);}
     activityDispose=()=>{disposed=true;publishNativeActivity=undefined;if(store.GetAppActivity===patched)store.GetAppActivity=old;for(const [name,fn,wrapper] of guards)if(store[name]===wrapper)store[name]=fn;for(const [id,value] of published){const map=store.m_mapAppActivity;if(map?.get(id)===value){const original=originalEntries.get(id);if(original===undefined)map.delete(id);else map.set(id,original);}}localActivityCache.clear();};publishNativeActivity(viewedApp());log('Native activity data adapter installed');
   }
