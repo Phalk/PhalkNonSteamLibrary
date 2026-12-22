@@ -151,17 +151,64 @@ const PluginEntryPointMain = () => ({default: function start() {
 // ================================================================
 // BEGIN: HomePlaytime / Saved playtime and overview updates
 // ================================================================
-  const playOriginal=new Map(),playPatches=new Map(); let playTimes={},playAccount,playTimer,playMap,playMapUndo,playDiskAt=0,playDiskReady=false;
+  const playOriginal=new Map(),playPatches=new Map(); let playTimes={},playOverrides={},playAccount,playTimer,playMap,playMapUndo,playDiskAt=0,playDiskReady=false;
+  function loadPlaytimeOverrides(user){try{const value=JSON.parse(localStorage.getItem('PhalkNonSteamLibrary.playtime.'+user)||'{}');return value&&typeof value==='object'&&!Array.isArray(value)?value:{};}catch{return {};}}
+  // The library header reads AppDetails, independently of the overview used by home cards.
+  const playDetails=new Map();
+  function syncPlaytimeDetails(){
+    const store=window.appDetailsStore;
+    for(const [id,record] of playDetails){
+      if(store===record.store&&playOverrides[id|0])continue;
+      record.subscription?.unregister();
+      if(record.written&&record.data.details===record.written){
+        record.data.details={...record.written,...record.original};
+      }
+      playDetails.delete(id);
+    }
+    if(!store?.GetAppData)return;
+    for(const key of Object.keys(playOverrides)){
+      const id=Number(key)>>>0;
+      if(id<0x80000000)continue;
+      const existing=playDetails.get(id);
+      if(existing){existing.update();continue;}
+      const data=store.GetAppData(id);
+      if(!data)continue;
+      const record={store,data};
+      function update(){
+        const details=data.details,value=playOverrides[id|0];
+        if(stopped||!details||!value||playDetails.get(id)!==record)return;
+        const {nPlaytimeForever,nPlaytimeLastTwoWeeks,rtLastTimePlayed}=details;
+        if(record.written!==details)record.original={nPlaytimeForever,nPlaytimeLastTwoWeeks,rtLastTimePlayed};
+        if(nPlaytimeForever===value.minutes&&nPlaytimeLastTwoWeeks===value.recent&&rtLastTimePlayed===value.lastPlayed)return;
+        // Replace the observable reference just as Steam does on AppDetailsChanged.
+        data.details={...details,nPlaytimeForever:value.minutes,nPlaytimeLastTwoWeeks:value.recent,rtLastTimePlayed:value.lastPlayed};
+        record.written=data.details;
+      }
+      record.update=update;
+      playDetails.set(id,record);
+      update();
+      record.subscription=store.RegisterForAppData?.(id,update);
+    }
+  }
   function applyPlaytime(app) {
     const id=app.appid|0; if(id>=0)return false;
-    const old=playOriginal.get(id),saved=playTimes[id]; if(!saved&&!old)return false;
-    let total=app.minutes_playtime_forever,recent=app.minutes_playtime_last_two_weeks;
-    if(old?.app===app){if(total===old.written)total=old.total;if(recent===old.week)recent=old.recent;}
-    const written=total||saved?.[0]||total,week=recent||saved?.[1]||recent;
-    if(total!==written||recent!==week)playOriginal.set(id,{app,total,recent,written,week});else playOriginal.delete(id);
-    const changed=app.minutes_playtime_forever!==written||app.minutes_playtime_last_two_weeks!==week;
-    if(app.minutes_playtime_forever!==written)app.minutes_playtime_forever=written;
-    if(app.minutes_playtime_last_two_weeks!==week)app.minutes_playtime_last_two_weeks=week;
+    const old=playOriginal.get(id),saved=playTimes[id],override=playOverrides[id];
+    if(!saved&&!old&&!override)return false;
+    const original={},written={};
+    let changed=false;
+    function field(name,value,fallback){
+      const current=app[name];
+      const native=old?.app===app&&Object.hasOwn(old.written,name)&&current===old.written[name]?old.original[name]:current;
+      const next=value??(native||fallback||native);
+      if(next!==native){original[name]=native;written[name]=next;}
+      if(next!==current){app[name]=next;changed=true;}
+    }
+    field('minutes_playtime_forever',override?.minutes,saved?.[0]);
+    field('minutes_playtime_last_two_weeks',override?.recent,saved?.[1]);
+    field('rt_last_time_played',override?.lastPlayed);
+    field('rt_last_time_played_or_installed',override?.lastPlayed);
+    if(Object.keys(written).length)playOriginal.set(id,{app,original,written});
+    else playOriginal.delete(id);
     return changed;
   }
   function installPlaytime(first){
@@ -169,19 +216,25 @@ const PluginEntryPointMain = () => ({default: function start() {
     let proto=Object.getPrototypeOf(first);while(proto&&!Object.hasOwn(proto,'SetLastTimePlayed'))proto=Object.getPrototypeOf(proto);
     if(!proto||playPatches.has(proto))return;
     const old=proto.SetLastTimePlayed;if(typeof old!=='function')return;
-    function patched(...args){applyPlaytime(this);return old.apply(this,args);}
+    function patched(...args){
+      applyPlaytime(this);
+      const result=old.apply(this,args);
+      if(playOverrides[this.appid|0])applyPlaytime(this);
+      return result;
+    }
     proto.SetLastTimePlayed=patched;playPatches.set(proto,()=>{if(proto.SetLastTimePlayed===patched)proto.SetLastTimePlayed=old;});
   }
   function syncPlaytimes(apps,data){
-    const keys=new Set([...Object.keys(data),...Object.keys(playTimes),...playOriginal.keys()]);
+    const keys=new Set([...Object.keys(data),...Object.keys(playTimes),...Object.keys(playOverrides),...playOriginal.keys()].map(Number));
     playTimes=data;
+    syncPlaytimeDetails();
     if(!apps)return;
     for(const key of keys){
       const id=key>>>0, mapKey=apps.has(id)?id:id|0, app=apps.get(mapKey);
       if(!app){playOriginal.delete(id|0);continue;}
       if(!stopped)installPlaytime(app);
       const saved=playTimes[id|0], previous=playOriginal.get(id|0);
-      const needsPlaytime=saved&&(!app.minutes_playtime_forever&&saved[0]||
+      const needsPlaytime=playOverrides[id|0]||saved&&(!app.minutes_playtime_forever&&saved[0]||
         !app.minutes_playtime_last_two_weeks&&saved[1]);
       // Steam's full overview update initially inserts plain objects. Once
       // the home card has read one, editing its fields doesn't invalidate it.
@@ -198,11 +251,23 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(applyPlaytime(app))apps.data_?.get(mapKey)?.reportChanged?.();
     }
   }
+  function publishPlaytimeOverride(account,appid,minutes,recent,lastPlayed){
+    const id=Number(appid)>>>0,signed=id|0;
+    if(stopped||id<0x80000000||![minutes,recent,lastPlayed].every(Number.isInteger))return false;
+    if(!playAccount){playAccount=String(account);playOverrides=loadPlaytimeOverrides(playAccount);}
+    if(String(account)!==String(playAccount))return false;
+    const updated={...playOverrides,[signed]:{minutes,recent,lastPlayed}};
+    localStorage.setItem('PhalkNonSteamLibrary.playtime.'+playAccount,JSON.stringify(updated));
+    playOverrides=updated;
+    syncPlaytimes(window.appStore?.m_mapApps,playTimes);
+    return true;
+  }
   function stopHomePlaytime(){
     clearTimeout(playTimer);
     playMapUndo?.();
     for(const undo of playPatches.values())undo();
     playPatches.clear();
+    playOverrides={};
     syncPlaytimes(window.appStore?.m_mapApps,{});
   }
   function watchPlaytimeMap(apps){
@@ -220,26 +285,34 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(stopped)return;
     let delay=100;
     try{
-      const store=window.appStore,apps=store?.m_mapApps,user=(store?.m_cm?.steamid?.GetAccountID?.()||window.friendStore?.currentUserSteamID?.GetAccountID?.());
-      watchPlaytimeMap(apps);
-      classifyLibraryShortcuts(apps);
+      const store=window.appStore,apps=store?.m_mapApps,user=String(store?.m_cm?.steamid?.GetAccountID?.()||window.friendStore?.currentUserSteamID?.GetAccountID?.()||'');
       if(!user)return;
       const key='HomePlaytime.'+user;
       if(playAccount!==user){
-        syncPlaytimes(apps,{});playAccount=user;playDiskAt=0;playDiskReady=false;
-        const saved=cacheRead(key);if(saved&&typeof saved==='object'&&!Array.isArray(saved))syncPlaytimes(apps,saved);
+        playOverrides={};syncPlaytimes(apps,{});playAccount=user;playDiskAt=0;playDiskReady=false;
+        playOverrides=loadPlaytimeOverrides(user);
+        const saved=cacheRead(key);
+        syncPlaytimes(apps,saved&&typeof saved==='object'&&!Array.isArray(saved)?saved:{});
       }
+      watchPlaytimeMap(apps);
+      classifyLibraryShortcuts(apps);
       if(!playDiskAt||Date.now()-playDiskAt>=30000){
         const data=await rpc('ReadPlaytimes',{account:String(user)});
         if(stopped||playAccount!==user)return;
         if(!data||typeof data!=='object'||Array.isArray(data)){delay=1000;return;}
         const currentApps=window.appStore?.m_mapApps;watchPlaytimeMap(currentApps);
         syncPlaytimes(currentApps,data);playDiskAt=Date.now();
+        for(const [id,value] of Object.entries(playOverrides)){
+          rpc('SavePlaytimeOverride',{payload:JSON.stringify({account:String(user),appid:Number(id)>>>0,
+            minutes:value.minutes,recent:value.recent,last_played:value.lastPlayed})})
+            .catch(error=>console.warn('[PhalkLocalAchievements] playtime override sync',error));
+        }
         if(!playDiskReady)log('Playtime loaded from localconfig.vdf:',Object.keys(data).length,'shortcuts');
         playDiskReady=true;cacheWrite(key,data);
       }else syncPlaytimes(apps,playTimes);
       // During startup, disk data can arrive before Steam publishes the app map.
-      if(window.appStore?.m_mapApps?.size&&window.appStore.m_bIsInitialized!==false)delay=30000;
+      if(window.appStore?.m_mapApps?.size&&window.appStore.m_bIsInitialized!==false&&
+        (window.appDetailsStore||!Object.keys(playOverrides).length))delay=30000;
     }catch(e){delay=1000;console.warn('[PhalkLocalAchievements] playtime',e);}
     finally{if(!stopped)playTimer=setTimeout(refreshPlaytime,delay);}
   }
@@ -1285,7 +1358,13 @@ const PluginEntryPointMain = () => ({default: function start() {
     for(const [key,entry] of pinned)if(entry.id===id){
       pinned.delete(key);
       for(const client of clients)try{
-        if(JSON.stringify(client.getQueryData?.(entry.key))===entry.text)client.removeQueries?.({queryKey:entry.key,exact:true});
+        if(JSON.stringify(client.getQueryData?.(entry.key))!==entry.text)continue;
+        const appid=Number(entry.key[1])>>>0,suffix=entry.key[2];
+        let empty;
+        if(suffix==='schema'||suffix==='schema_v2')empty={appid,language:'english',groups:[],schema_hash:0,schema_version:0};
+        else if(suffix==='globalpercentages')empty={percentages:{}};
+        else if(suffix==='user_achievements')empty={appid,steamid:entry.key[3]||'',achievements:{},groups:{},schema_hash:0};
+        if(empty)client.setQueryData?.(entry.key,empty);
       }catch{}
     }
     const progress=window.appAchievementProgressCache?.m_achievementProgress?.mapCache;
@@ -1304,7 +1383,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(row.manualOptIn){
       rows.set(id,row);schemaCache.delete(id);runningSessions.delete(id);
       clearTimeout(nativeTimer);updateNative();publishLibraryData();
-    }else unpublishManualRow(id);
+    }else{unpublishManualRow(id);clearTimeout(nativeTimer);updateNative();}
     return true;
   }
   function setManualAchievement(id,achievementId,unlocked,when){
@@ -1424,7 +1503,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   function ManualAchievementPropertiesPanel({appid}){
     const React=window.SP_REACT,h=React.createElement,id=Number(appid)>>>0;
     const steamUser=(window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.();
-    const [,refresh]=React.useState(0),[result,setResult]=React.useState({state:'checking'}),[message,setMessage]=React.useState('');
+    const [,refresh]=React.useState(0),[result,setResult]=React.useState({state:'checking'}),[message,setMessage]=React.useState(''),[search,setSearch]=React.useState('');
     const ui=useSettingsUI();
     React.useEffect(()=>{
       let active=true;
@@ -1461,12 +1540,16 @@ const PluginEntryPointMain = () => ({default: function start() {
       else setMessage('Could not save manual achievements.');
     }
     const items=enabled?[...row.achievements].sort((a,b)=>String(a.name).localeCompare(String(b.name))):[];
+    const query=search.trim().toLocaleLowerCase();
+    const visibleItems=query?items.filter(item=>`${item.name||''} ${item.description||''}`.toLocaleLowerCase().includes(query)):items;
     return ui.section('Manual Achievements',
       ui.toggle('Enable manual achievements',enabled,toggle),
       enabled?ui.status(row.source==='local-template'?'Using achievements.json. The game’s progress file will take over once it exists.':
         row.source==='ra-template'?'RetroAchievements unlocks are saved locally.':'Achievement unlocks are saved locally.'):null,
+      enabled?ui.text('Search achievements',search,setSearch,{placeholder:'Search by name or description'}):null,
       message?ui.status(message,{role:'status'}):null,
-      ...items.map(item=>{
+      enabled&&query&&!visibleItems.length?ui.status('No achievements match your search.'):null,
+      ...visibleItems.map(item=>{
         const earned=Object.hasOwn(row.unlocks||{},item.id),value=earned?manualUnlockedAt(row.unlocks[item.id]):'';
         return h('div',{key:item.id},
           ui.toggle(item.name,earned,checked=>{if(setManualAchievement(id,item.id,checked,value))refresh(n=>n+1);}),
@@ -1981,6 +2064,10 @@ const PluginEntryPointMain = () => ({default: function start() {
     const [playing,setPlaying]=React.useState(false);
     const [dontPlayMusic,setDontPlayMusic]=React.useState(entry.dont_play_music===true);
     const [dontLink,setDontLink]=React.useState(entry.dont_link===true);
+    const [playtime,setPlaytime]=React.useState({minutes:'',recent:'',lastPlayed:''});
+    const [playtimeStatus,setPlaytimeStatus]=React.useState('Loading playtime override...');
+    const [playtimeBusy,setPlaytimeBusy]=React.useState(false);
+    const playtimeAccount=window.appStore?.m_cm?.steamid?.GetAccountID?.()||window.friendStore?.currentUserSteamID?.GetAccountID?.();
     const previewOwner=React.useRef({});
     const trackRefresh=React.useRef(null);
     const trackingDownload=React.useRef(false);
@@ -2014,6 +2101,21 @@ const PluginEntryPointMain = () => ({default: function start() {
         api?.stopPreview?.(previewOwner.current);
       };
     },[appid]);
+    React.useEffect(()=>{
+      let active=true;
+      if(!shortcut||!playtimeAccount){setPlaytimeStatus('Steam account is not available.');return()=>{active=false;};}
+      rpc('GetPlaytimeOverride',{account:String(playtimeAccount),appid}).then(data=>{
+        if(!active)return;
+        const saved=loadPlaytimeOverrides(playtimeAccount)[appid|0];
+        if(saved)data={minutes:saved.minutes,recent:saved.recent,last_played:saved.lastPlayed};
+        if(!data||data.error)throw Error(data?.error||'Could not read localconfig.vdf.');
+        const date=Number(data?.last_played)>0?new Date(Number(data.last_played)*1000):null;
+        const localDate=date&&!Number.isNaN(date.getTime())?new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16):'';
+        setPlaytime({minutes:String(data?.minutes||0),recent:String(data?.recent||0),lastPlayed:localDate});
+        setPlaytimeStatus(saved?'Values read from the saved playtime override.':'Values read from localconfig.vdf.');
+      }).catch(error=>{if(active)setPlaytimeStatus(error.message||'Could not read localconfig.vdf.');});
+      return()=>{active=false;};
+    },[appid,playtimeAccount,shortcut]);
     const [query,setQuery]=React.useState('');
     const [busy,setBusy]=React.useState(false);
     const lock=React.useRef(false);
@@ -2096,6 +2198,22 @@ const PluginEntryPointMain = () => ({default: function start() {
         setMusicStatus('Saved track removed.');
       });
     }
+    async function savePlaytime(){
+      if(playtimeBusy)return;
+      setPlaytimeBusy(true);setPlaytimeStatus('');
+      try{
+        const date=playtime.lastPlayed?new Date(playtime.lastPlayed):null;
+        const minutes=Number(playtime.minutes),recent=Number(playtime.recent),lastPlayed=date?Math.floor(date.getTime()/1000):0;
+        if(!playtime.minutes.trim()||!playtime.recent.trim()||![minutes,recent,lastPlayed].every(n=>Number.isInteger(n)&&n>=0&&n<=2147483647))
+          throw Error('Enter whole minutes and a valid date.');
+        const response=await rpc('SavePlaytimeOverride',{payload:JSON.stringify({account:String(playtimeAccount),appid,minutes,recent,last_played:lastPlayed})});
+        if(!response?.ok)throw Error(response?.error||'Could not save playtime.');
+        if(!publishPlaytimeOverride(playtimeAccount,appid,minutes,recent,lastPlayed))
+          throw Error('Saved to localconfig.vdf, but the active account changed. Reopen properties.');
+        setPlaytimeStatus('Playtime saved.');
+      }catch(error){setPlaytimeStatus(error.message||'Could not save playtime override.');}
+      finally{setPlaytimeBusy(false);}
+    }
     function listen() {
       const api=window.BigPictureGameMusic;
       if(playing){api?.stopPreview(previewOwner.current);return;}
@@ -2136,7 +2254,13 @@ const PluginEntryPointMain = () => ({default: function start() {
           publishers:'Publishers (comma-separated)',release_date:'Release date override'}).map(([key,label])=>
           text(label,fields[key],value=>setFields({...fields,[key]:value}),key==='description'?'textarea':'input')),
         h('div',{style:actions},action('Save link',()=>save()),linked(appid)?action('Remove link and overrides',()=>save(true)):null),
-        ui.status(linkStatus,{role:'status'})));
+        ui.status(linkStatus,{role:'status'})),
+      shortcut&&ui.section('Playtime',
+        text('Total minutes',playtime.minutes,value=>setPlaytime({...playtime,minutes:value})),
+        text('Minutes in the last two weeks',playtime.recent,value=>setPlaytime({...playtime,recent:value})),
+        ui.text('Last played',playtime.lastPlayed,value=>setPlaytime({...playtime,lastPlayed:value}),{type:'datetime-local'}),
+        ui.button('Save playtime',{disabled:playtimeBusy||!playtimeAccount||!playtime.minutes||!playtime.recent,onClick:savePlaytime}),
+        ui.status(playtimeStatus,{role:'status'})));
   }
 
   const propertyPageLists=new Map();
@@ -2572,7 +2696,7 @@ const PluginEntryPointMain = () => ({default: function start() {
 // ================================================================
 // BEGIN: PhalkLibrary / Startup and cleanup
 // ================================================================
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),formStyles,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearMusicMenus();menuOrderPatch?.unpatch?.();menuOrderPatch=undefined;clearTimeout(runningTimer);runningSessions.clear();clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),setPlaytimeOverride:publishPlaytimeOverride,formStyles,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearMusicMenus();menuOrderPatch?.unpatch?.();menuOrderPatch=undefined;clearTimeout(runningTimer);runningSessions.clear();clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
   log('Standalone frontend started');
@@ -2977,14 +3101,18 @@ const PluginEntryPointMain = () => ({default: function start() {
         }
       }
       // Big Picture briefly clears focus while moving between tiles. Avoid
-      // cancelling a track until the selection has actually disappeared.
+      // cancelling a track only while focus is genuinely between tiles.
       if(mode===4&&active&&id===null&&selected){
-        if(!selectionLostAt)selectionLostAt=Date.now();
-        if(Date.now()-selectionLostAt<750)id=selected;
+        const focused=surface.document.activeElement;
+        const focusCleared=!focused||focused===surface.document.body||focused===surface.document.documentElement;
+        if(focusCleared){
+          if(!selectionLostAt)selectionLostAt=Date.now();
+          if(Date.now()-selectionLostAt<750)id=selected;
+        }
       }else selectionLostAt=0;
       if (id !== selected) {
         selectionLostAt=0;selected = id; nextPoll = Date.now() + 2000; clearTimeout(delay); stop(mode === 4 && options.playInBigPicture === false); ui?.remove(); ui = null; updateOverlay();
-        if (id) { console.log('[BigPictureGameMusic] selected ' + id + ' ' + gameName(id)); delay = setTimeout(sync, 150); }
+        if (id) { console.log('[BigPictureGameMusic] selected ' + id + ' ' + gameName(id)); delay = setTimeout(sync, 750); }
       }
       if (selected && Date.now() >= nextPoll) { nextPoll = Date.now() + 2000; sync(); }
     } catch (e) { console.warn('[BigPictureGameMusic]', e); }

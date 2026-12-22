@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.4
+
+- Added a playtime editor for non-Steam shortcuts, including total playtime, the last two weeks, and last played time.
+- Added search to the Manual Achievements properties page.
+- Updated the Steam library immediately when manual achievements are enabled, disabled, or changed.
+
 ## 0.0.3
 
 - Added manual achievements from a local `achievements.json` for shortcuts and installed Steam games without official achievements.
