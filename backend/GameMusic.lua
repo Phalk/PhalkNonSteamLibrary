@@ -1179,14 +1179,18 @@ const PluginEntryPointMain = () => ({default: function start() {
         }
       }
       // Big Picture briefly clears focus while moving between tiles. Avoid
-      // cancelling a track until the selection has actually disappeared.
+      // cancelling a track only while focus is genuinely between tiles.
       if(mode===4&&active&&id===null&&selected){
-        if(!selectionLostAt)selectionLostAt=Date.now();
-        if(Date.now()-selectionLostAt<750)id=selected;
+        const focused=surface.document.activeElement;
+        const focusCleared=!focused||focused===surface.document.body||focused===surface.document.documentElement;
+        if(focusCleared){
+          if(!selectionLostAt)selectionLostAt=Date.now();
+          if(Date.now()-selectionLostAt<750)id=selected;
+        }
       }else selectionLostAt=0;
       if (id !== selected) {
         selectionLostAt=0;selected = id; nextPoll = Date.now() + 2000; clearTimeout(delay); stop(mode === 4 && options.playInBigPicture === false); ui?.remove(); ui = null; updateOverlay();
-        if (id) { console.log('[BigPictureGameMusic] selected ' + id + ' ' + gameName(id)); delay = setTimeout(sync, 150); }
+        if (id) { console.log('[BigPictureGameMusic] selected ' + id + ' ' + gameName(id)); delay = setTimeout(sync, 750); }
       }
       if (selected && Date.now() >= nextPoll) { nextPoll = Date.now() + 2000; sync(); }
     } catch (e) { console.warn('[BigPictureGameMusic]', e); }

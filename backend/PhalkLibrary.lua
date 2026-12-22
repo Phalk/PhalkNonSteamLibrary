@@ -1622,6 +1622,10 @@ const PluginEntryPointMain = () => ({default: function start() {
     const [playing,setPlaying]=React.useState(false);
     const [dontPlayMusic,setDontPlayMusic]=React.useState(entry.dont_play_music===true);
     const [dontLink,setDontLink]=React.useState(entry.dont_link===true);
+    const [playtime,setPlaytime]=React.useState({minutes:'',recent:'',lastPlayed:''});
+    const [playtimeStatus,setPlaytimeStatus]=React.useState('Loading playtime override...');
+    const [playtimeBusy,setPlaytimeBusy]=React.useState(false);
+    const playtimeAccount=window.appStore?.m_cm?.steamid?.GetAccountID?.()||window.friendStore?.currentUserSteamID?.GetAccountID?.();
     const previewOwner=React.useRef({});
     const trackRefresh=React.useRef(null);
     const trackingDownload=React.useRef(false);
@@ -1655,6 +1659,21 @@ const PluginEntryPointMain = () => ({default: function start() {
         api?.stopPreview?.(previewOwner.current);
       };
     },[appid]);
+    React.useEffect(()=>{
+      let active=true;
+      if(!shortcut||!playtimeAccount){setPlaytimeStatus('Steam account is not available.');return()=>{active=false;};}
+      rpc('GetPlaytimeOverride',{account:String(playtimeAccount),appid}).then(data=>{
+        if(!active)return;
+        const saved=loadPlaytimeOverrides(playtimeAccount)[appid|0];
+        if(saved)data={minutes:saved.minutes,recent:saved.recent,last_played:saved.lastPlayed};
+        if(!data||data.error)throw Error(data?.error||'Could not read localconfig.vdf.');
+        const date=Number(data?.last_played)>0?new Date(Number(data.last_played)*1000):null;
+        const localDate=date&&!Number.isNaN(date.getTime())?new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16):'';
+        setPlaytime({minutes:String(data?.minutes||0),recent:String(data?.recent||0),lastPlayed:localDate});
+        setPlaytimeStatus(saved?'Values read from the saved playtime override.':'Values read from localconfig.vdf.');
+      }).catch(error=>{if(active)setPlaytimeStatus(error.message||'Could not read localconfig.vdf.');});
+      return()=>{active=false;};
+    },[appid,playtimeAccount,shortcut]);
     const [query,setQuery]=React.useState('');
     const [busy,setBusy]=React.useState(false);
     const lock=React.useRef(false);
@@ -1737,6 +1756,22 @@ const PluginEntryPointMain = () => ({default: function start() {
         setMusicStatus('Saved track removed.');
       });
     }
+    async function savePlaytime(){
+      if(playtimeBusy)return;
+      setPlaytimeBusy(true);setPlaytimeStatus('');
+      try{
+        const date=playtime.lastPlayed?new Date(playtime.lastPlayed):null;
+        const minutes=Number(playtime.minutes),recent=Number(playtime.recent),lastPlayed=date?Math.floor(date.getTime()/1000):0;
+        if(!playtime.minutes.trim()||!playtime.recent.trim()||![minutes,recent,lastPlayed].every(n=>Number.isInteger(n)&&n>=0&&n<=2147483647))
+          throw Error('Enter whole minutes and a valid date.');
+        const response=await rpc('SavePlaytimeOverride',{payload:JSON.stringify({account:String(playtimeAccount),appid,minutes,recent,last_played:lastPlayed})});
+        if(!response?.ok)throw Error(response?.error||'Could not save playtime.');
+        if(!publishPlaytimeOverride(playtimeAccount,appid,minutes,recent,lastPlayed))
+          throw Error('Saved to localconfig.vdf, but the active account changed. Reopen properties.');
+        setPlaytimeStatus('Playtime saved.');
+      }catch(error){setPlaytimeStatus(error.message||'Could not save playtime override.');}
+      finally{setPlaytimeBusy(false);}
+    }
     function listen() {
       const api=window.BigPictureGameMusic;
       if(playing){api?.stopPreview(previewOwner.current);return;}
@@ -1777,7 +1812,13 @@ const PluginEntryPointMain = () => ({default: function start() {
           publishers:'Publishers (comma-separated)',release_date:'Release date override'}).map(([key,label])=>
           text(label,fields[key],value=>setFields({...fields,[key]:value}),key==='description'?'textarea':'input')),
         h('div',{style:actions},action('Save link',()=>save()),linked(appid)?action('Remove link and overrides',()=>save(true)):null),
-        ui.status(linkStatus,{role:'status'})));
+        ui.status(linkStatus,{role:'status'})),
+      shortcut&&ui.section('Playtime',
+        text('Total minutes',playtime.minutes,value=>setPlaytime({...playtime,minutes:value})),
+        text('Minutes in the last two weeks',playtime.recent,value=>setPlaytime({...playtime,recent:value})),
+        ui.text('Last played',playtime.lastPlayed,value=>setPlaytime({...playtime,lastPlayed:value}),{type:'datetime-local'}),
+        ui.button('Save playtime',{disabled:playtimeBusy||!playtimeAccount||!playtime.minutes||!playtime.recent,onClick:savePlaytime}),
+        ui.status(playtimeStatus,{role:'status'})));
   }
 
   const propertyPageLists=new Map();
@@ -2206,7 +2247,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     if (panels && panels[pluginName]===settingsPanel) delete panels[pluginName];
     settingsPanel=undefined;
   }
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),formStyles,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearMusicMenus();menuOrderPatch?.unpatch?.();menuOrderPatch=undefined;clearTimeout(runningTimer);runningSessions.clear();clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),setPlaytimeOverride:publishPlaytimeOverride,formStyles,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearMusicMenus();menuOrderPatch?.unpatch?.();menuOrderPatch=undefined;clearTimeout(runningTimer);runningSessions.clear();clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
   log('Standalone frontend started');
