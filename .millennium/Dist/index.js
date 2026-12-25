@@ -326,7 +326,7 @@ const PluginEntryPointMain = () => ({default: function start() {
 // ================================================================
 // BEGIN: PhalkLibrary / Links, metadata and selection
 // ================================================================
-  function acceptLinks(value){if(!value||typeof value!=='object')return;let changed=false;for(const id of new Set([...Object.keys(steamLinks),...Object.keys(value)])){if(JSON.stringify(steamLinks[id])!==JSON.stringify(value[id])){changed=true;restoreMetadata(Number(id));metadata.delete(Number(id));metadataRetry.delete(Number(id));}}steamLinks=value;for(const [id,row] of rows){if(row.source==='ra-template'&&(row.steamApp||0)!==officialApp(id))unpublishManualRow(id);}cacheWrite(cachedLinksKey,value);refreshOfficialIcons();if(linksReady)scheduleControllerSync();const id=Number(viewedApp())>>>0;if(changed&&id>=0x80000000&&linked(id)?.steam_appid){scanDue.delete(String(id));scan(true);}}
+  function acceptLinks(value){if(!value||typeof value!=='object')return;let changed=false;for(const id of new Set([...Object.keys(steamLinks),...Object.keys(value)])){if(JSON.stringify(steamLinks[id])!==JSON.stringify(value[id])){changed=true;restoreMetadata(Number(id));metadata.delete(Number(id));metadataRetry.delete(Number(id));}}steamLinks=value;for(const [id,row] of rows){if(row.source==='ra-template'&&(row.steamApp||0)!==officialApp(id))unpublishManualRow(id);}cacheWrite(cachedLinksKey,value);refreshOfficialIcons();if(linksReady){syncSelectedController(viewedApp());scheduleControllerSync();}if(changed)refreshFriendsGameplayInfo();const id=Number(viewedApp())>>>0;if(changed&&id>=0x80000000&&linked(id)?.steam_appid){scanDue.delete(String(id));scan(true);}}
   async function loadLinks(){const state=await rpc('GetSteamLinks');if(state?.error)throw Error(state.error);acceptLinks(state?.links);return steamLinks;}
   function publishLibraryData(){publishNativeActivity?.(viewedApp());}
   function mediaKey(link){return igdbPrefix+'media.native.'+encodeURIComponent(String(link.igdb_id||matchName(link.overrides?.name||link.name)));}
@@ -368,14 +368,15 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   function shortcutIgdbDestination(id) {
     const link=linked(id);
-    if (link) {
-      const key=mediaKey(link);
-      const cached=gallery.get(key)||cacheRead(key);
-      if (igdbGameUrl(cached?.url)) return igdbGameUrl(cached.url);
-    }
     const app=window.appStore?.GetAppOverviewByAppID?.(id)||window.appStore?.m_mapApps?.get(id)||window.appStore?.m_mapApps?.get(id|0);
     const name=link?.overrides?.name||link?.name||app?.display_name;
-    return name?'https://www.igdb.com/search?type=1&q='+encodeURIComponent(name):'https://www.igdb.com/games';
+    return name?'https://www.phalk.net/profiles/game?name='+encodeURIComponent(name):'https://www.phalk.net/profiles/game';
+  }
+  function openShortcutProfile(id){
+    const destination=shortcutIgdbDestination(id),ui=window.SteamUIStore;
+    const navigator=ui?.ActiveWindowInstance?.Navigator||ui?.WindowStore?.MainWindowInstance?.Navigator||window.tempNavStore?.GetNavigator?.();
+    if(typeof navigator?.SteamWeb==='function'){navigator.SteamWeb(destination);return;}
+    window.open?.(destination,'_blank','noopener');
   }
   const libraryCommunityLinkTypes=new Set(['GameHub','GameHubDiscussions','GameHubGuides','HelpAppPage']);
   let installedLibraryUrlStore,restoreLibraryUrls;
@@ -471,7 +472,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   function watchSelectedShortcut(){
     if(stopped)return;clearTimeout(panelTimer);
-    try{installActivityLinks();const id=viewedApp();if(lastSelection!==id){lastSelection=id;if(id>0)prepareSelected(id,true);if(id>=0x80000000){const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed(true);}}}
+    try{installActivityLinks();installFriendsGameplayInfo();watchControllerPanelDetails();const id=viewedApp(),changed=lastSelection!==id;if(changed)lastSelection=id;syncSelectedController(id);syncControllerPanel(id);if(changed){if(id>0)prepareSelected(id,true);if(id>=0x80000000){const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed(true);}}}
     catch(e){log('Selected shortcut',e);}finally{if(!stopped)panelTimer=setTimeout(watchSelectedShortcut,100);}
   }
 // ================================================================
@@ -816,6 +817,33 @@ const PluginEntryPointMain = () => ({default: function start() {
       for(const key of keys){const previous=c.getQueryState?.(key)?.data;if(previous?.visible!==true||previous?.name!==data.name)c.setQueryData(key,data);}
     }catch{}
   }
+  let friendsGameplayInfoDispose;
+  function refreshFriendsGameplayInfo(){
+    const id=Number(viewedApp())>>>0;if(id<0x80000000)return;
+    for(const client of queryClients())try{
+      for(const query of client.getQueryCache().getAll()){
+        const key=query.queryKey;
+        if(Array.isArray(key)&&key[0]==='FriendsGameplayInfo'&&(Number(key[2])>>>0)===id)
+          client.invalidateQueries({queryKey:key,exact:true});
+      }
+    }catch(e){log('Friends gameplay refresh',e);}
+  }
+  function installFriendsGameplayInfo(){
+    if(friendsGameplayInfoDispose)return;
+    const service=window.MILLENNIUM_API?.findModuleExport?.(value=>value&&typeof value.GetFriendsGameplayInfo==='function'&&typeof value.GetNicknameList==='function');
+    if(!service)return;
+    const original=service.GetFriendsGameplayInfo;
+    function linkedGameplayInfo(transport,request,...args){
+      try{
+        const body=request?.Body?.(),id=Number(body?.toObject?.()?.appid)>>>0;
+        if(id>=0x80000000){const native=officialApp(id);if(native)body.set_appid(native);}
+      }catch(e){log('Friends gameplay link',e);}
+      return original.call(this,transport,request,...args);
+    }
+    service.GetFriendsGameplayInfo=linkedGameplayInfo;
+    friendsGameplayInfoDispose=()=>{if(service.GetFriendsGameplayInfo===linkedGameplayInfo)service.GetFriendsGameplayInfo=original;};
+    refreshFriendsGameplayInfo();
+  }
   function installNativeActivity(){
     if(activityDispose)return;
     const api=window.MILLENNIUM_API;let store;
@@ -859,7 +887,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     }
     store.GetAppActivity=patched;
     publishNativeActivity=id=>{const key=Number(id)>>>0;if(key>=0x80000000||isManualRow(rows.get(key))||rows.get(key)?.source==='phalk-local'||published.has(key))try{patched.call(store,id);}catch(e){log('Activity publish',e);}};
-    for(const name of ['FetchLatestActivity','FetchLatestActivityFromServer','FetchActivityHistory','RequestRestoreActivity','RestoreActivity','MergeLatestActivityFromServer','MergeActivityHistory','SaveActivity']){const fn=store[name];if(typeof fn!=='function')continue;const wrapper=function(appid,...args){const id=Number(appid)>>>0;if(id<0x80000000)return fn.call(this,appid,...args);const native=officialApp(id);return native&&name!=='SaveActivity'?fn.call(this,native,...args):Promise.resolve();};store[name]=wrapper;guards.push([name,fn,wrapper]);}
+    for(const name of ['FetchLatestActivity','FetchLatestActivityFromServer','FetchActivityHistory','RequestRestoreActivity','RestoreActivity','MergeLatestActivityFromServer','MergeActivityHistory','SaveActivity']){const fn=store[name];if(typeof fn!=='function')continue;const wrapper=function(appid,...args){const id=Number(appid)>>>0;if(id<0x80000000)return fn.call(this,appid,...args);if(name==='SaveActivity'){openShortcutProfile(id);return Promise.resolve();}const native=officialApp(id);return native?fn.call(this,native,...args):Promise.resolve();};store[name]=wrapper;guards.push([name,fn,wrapper]);}
     activityDispose=()=>{disposed=true;publishNativeActivity=undefined;if(store.GetAppActivity===patched)store.GetAppActivity=old;for(const [name,fn,wrapper] of guards)if(store[name]===wrapper)store[name]=fn;for(const [id,value] of published){const map=store.m_mapAppActivity;if(map?.get(id)===value){const original=originalEntries.get(id);if(original===undefined)map.delete(id);else map.set(id,original);}}localActivityCache.clear();};publishNativeActivity(viewedApp());log('Native activity data adapter installed');
   }
   function communityGameIcon(id) {
@@ -2499,6 +2527,37 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   // Adapt only shortcut controller metadata; restore the original values on unload.
   let controllerTimer,controllerMap,controllerMapUndo;
+  let controllerPanelDetails,controllerPanelStore,controllerPanelStoreUndo;
+  function restoreControllerPanel(){
+    const saved=controllerPanelDetails;controllerPanelDetails=undefined;
+    if(saved&&saved.details.bStorePagePublished===true)
+      saved.details.bStorePagePublished=saved.published;
+  }
+  function syncControllerPanel(id,publishedDetails){
+    const key=Number(id)>>>0;
+    const data=key>=0x80000000?window.appDetailsStore?.m_mapAppData?.get(key):undefined;
+    const details=publishedDetails||data?.details;
+    if(controllerPanelDetails?.details!==details)restoreControllerPanel();
+    if(!details||controllerPanelDetails||details.bStorePagePublished===true)return;
+    controllerPanelDetails={details,published:details.bStorePagePublished};
+    details.bStorePagePublished=true;
+  }
+  function watchControllerPanelDetails(){
+    const store=window.appDetailsStore;
+    if(store===controllerPanelStore)return;
+    controllerPanelStoreUndo?.();controllerPanelStoreUndo=undefined;controllerPanelStore=store;
+    if(typeof store?.AppDetailsChanged!=='function')return;
+    const original=store.AppDetailsChanged;
+    function publishShortcutControllerPanel(details,...args){
+      try{
+        const id=Number(details?.unAppID)>>>0;
+        if(id>=0x80000000&&id===(Number(viewedApp())>>>0))syncControllerPanel(id,details);
+      }catch(e){log('Controller panel details',e);}
+      return original.call(this,details,...args);
+    }
+    store.AppDetailsChanged=publishShortcutControllerPanel;
+    controllerPanelStoreUndo=()=>{if(store.AppDetailsChanged===publishShortcutControllerPanel)store.AppDetailsChanged=original;};
+  }
   const controllerSaved=new WeakMap(), controllerCache=new Map(), controllerPending=new Set(), controllerRetry=new Map();
   const controllerCategoryIds=[28,18,55,56,57,58,59,60];
   function sameControllerCategories(a,b){return a.size===b.size&&[...a].every(id=>b.has(id));}
@@ -2563,7 +2622,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     });
   }
   function stopControllers(){
-    clearTimeout(controllerTimer);controllerMapUndo?.();controllerMapUndo=undefined;controllerMap=undefined;
+    clearTimeout(controllerTimer);restoreControllerPanel();controllerPanelStoreUndo?.();controllerPanelStoreUndo=undefined;controllerPanelStore=undefined;controllerMapUndo?.();controllerMapUndo=undefined;controllerMap=undefined;
     const apps=window.appStore?.m_mapApps;if(!apps)return;
     for(const [key,app] of [...apps])if(controllerSaved.has(app)){
       const target=controllerTarget(app);if(target)publishController(apps,key,app,target);
@@ -2571,6 +2630,13 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   const controllerCachePrefix='PhalkLocalAchievements.controller.v1.';
   function scheduleControllerSync(){if(stopped)return;clearTimeout(controllerTimer);controllerTimer=setTimeout(syncControllers,0);}
+  function syncSelectedController(id){
+    const key=Number(id)>>>0,apps=window.appStore?.m_mapApps;
+    if(key<0x80000000||!apps||!linksReady)return;
+    watchControllerMap(apps);
+    const mapKey=apps.has(key)?key:key|0,app=apps.get(mapKey);
+    if(app)publishController(apps,mapKey,app,controllerTarget(app));
+  }
   function cachedControllerDetails(native){
     if(!controllerCache.has(native)){
       const saved=cacheRead(controllerCachePrefix+native);
@@ -2587,7 +2653,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       const categories=data.categories.map(x=>Number(x.id)).filter(Number.isInteger),at=Date.now();
       controllerCache.set(native,{at,categories:new Set(categories)});
       cacheWrite(controllerCachePrefix+native,{at,categories});
-      scheduleControllerSync();
+      syncSelectedController(viewedApp());scheduleControllerSync();
     }).catch(e=>log('Controller metadata',e)).finally(()=>controllerPending.delete(native));
   }
   function syncControllers(){
@@ -2696,7 +2762,7 @@ const PluginEntryPointMain = () => ({default: function start() {
 // ================================================================
 // BEGIN: PhalkLibrary / Startup and cleanup
 // ================================================================
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),setPlaytimeOverride:publishPlaytimeOverride,formStyles,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearMusicMenus();menuOrderPatch?.unpatch?.();menuOrderPatch=undefined;clearTimeout(runningTimer);runningSessions.clear();clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),setPlaytimeOverride:publishPlaytimeOverride,formStyles,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearMusicMenus();menuOrderPatch?.unpatch?.();menuOrderPatch=undefined;clearTimeout(runningTimer);runningSessions.clear();clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
   log('Standalone frontend started');
@@ -2705,7 +2771,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   nativeTimer=setTimeout(updateNative,0); scanTimer=setTimeout(scan,0);
   runningTimer=setTimeout(scanRunning,0);
   playTimer=setTimeout(refreshPlaytime,0);
-  loadLinks().then(()=>{if(!stopped){linksReady=true;scheduleControllerSync();publishLibraryData();watchSelectedShortcut();refreshViewedMetadata();autoLinkViewed(true);}}).catch(e=>console.warn('[PhalkLocalAchievements] links',e));
+  loadLinks().then(()=>{if(!stopped){linksReady=true;syncSelectedController(viewedApp());scheduleControllerSync();publishLibraryData();watchSelectedShortcut();refreshViewedMetadata();autoLinkViewed(true);}}).catch(e=>console.warn('[PhalkLocalAchievements] links',e));
   linkTimer=setTimeout(refreshViewedMetadata,0);
   propertyTimer=setTimeout(watchGameProperties,0);
   startGameMusic();
