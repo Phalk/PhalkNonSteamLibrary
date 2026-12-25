@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.7
+
+- Fixed the mojibake settings icon by using the native Millennium Settings icon.
+
 ## 0.0.6
 
 - Fixed inconsistent controller widget visibility when switching between games.
