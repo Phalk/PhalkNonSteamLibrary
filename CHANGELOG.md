@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.8
+
+- Replaced local GOG database reads with the GOG gameplay API and added independent GOG sign-in in plugin settings.
+- Added Steam achievement notifications for new local, GOG, Epic, and RetroAchievements unlocks while a shortcut game is running.
+- Grouped plugin settings and game properties into collapsible sections, clarified account setup and cache cleanup, and added connection status indicators.
+- Added RetroAchievements account progress as an achievement source after local, GOG, and Epic detection, with manual achievements kept as a separate fallback.
+
 ## 0.0.7
 
 - Fixed the mojibake settings icon by using the native Millennium Settings icon.

@@ -10,12 +10,66 @@ local graphUrl='https://launcher.store.epicgames.com/graphql'
 local loginUrl='https://www.epicgames.com/id/api/redirect?clientId=34a02cf8f4414e29b15921876da36f9a&responseType=code'
 local basic='MzRhMDJjZjhmNDQxNGUyOWIxNTkyMTg3NmRhMzZmOWE6ZGFhZmJjY2M3Mzc3NDUwMzlkZmZlNTNkOTRmYzc2Y2Y='
 local accountStates,assetCache,installedNameCache={},{},{}
+local negativeAchievementCache
+local function negatives()
+  if negativeAchievementCache then return negativeAchievementCache end
+  negativeAchievementCache={}
+  local file=config.path('epic-no-achievements.json')
+  if not fs.is_file(file) then return negativeAchievementCache end
+  local raw=utils.read_file(file)
+  if type(raw)~='string' or not raw:match('^%s*{.*}%s*$') then return negativeAchievementCache end
+  local ok,data=pcall(json.decode,raw)
+  if ok and type(data)=='table' then negativeAchievementCache=data end
+  return negativeAchievementCache
+end
+local function saveNegatives(entries)
+  if not fs.is_directory(config.dir) then fs.create_directories(config.dir) end
+  if utils.write_file(config.path('epic-no-achievements.json'),json.encode(entries))~=true then
+    return false
+  end
+  negativeAchievementCache=entries
+  return true
+end
+
+local function rememberNegative(namespace,appid)
+  local entries=negatives()
+  local shortcuts=entries[namespace]
+  if type(shortcuts)~='table' then shortcuts={} end
+  if shortcuts[appid] then return end
+  shortcuts[appid]=true
+  entries[namespace]=shortcuts
+  saveNegatives(entries)
+end
+
+function ResetEpicAchievementSearch(appid,account)
+  if type(account)=='string' and account:match('^%d+$') then assetCache[account]=nil end
+  local entries,updated=negatives(),{}
+  local legacy,matched=false,false
+  for namespace,shortcuts in pairs(entries) do
+    if type(shortcuts)=='table' and shortcuts[appid] then
+      matched=true
+    else
+      updated[namespace]=shortcuts
+      if shortcuts==true and not namespace:match('^reset:') then legacy=true end
+    end
+  end
+  -- Older records only have a namespace. Apply the reset when this shortcut next matches.
+  if legacy and not matched then updated['reset:'..appid]=true end
+  if not matched and not legacy then return true end
+  return saveNegatives(updated)
+end
 
 local function validAccount(value)return type(value)=='string' and value:match('^%d+$') and #value<=20 end
 local function path(account)return config.path('epic-'..account..'.json')end
 local function read(account)
   if not validAccount(account)then return{}end
-  local raw=utils.read_file(path(account));if type(raw)=='string'then local ok,data=pcall(json.decode,raw);if ok and type(data)=='table'then return data end end
+  local file=path(account)
+  if not fs.is_file(file) then return {} end
+  local raw=utils.read_file(file)
+  if type(raw)=='string' and raw:match('^%s*{.*}%s*$') then
+    local ok,data=pcall(json.decode,raw)
+    if ok and type(data)=='table' then return data end
+  end
   return{}
 end
 local function save(account,data)
@@ -40,6 +94,7 @@ end
 local function urlEncode(value)return formEncode(value)end
 local function decode(res)
   if not res or tonumber(res.status)~=200 or type(res.body)~='string'or #res.body>12*1024*1024 then return nil end
+  if not res.body:match('^%s*{.*}%s*$') then return nil end
   local ok,data=pcall(json.decode,res.body);if ok and type(data)=='table'then return data end
 end
 local function applyToken(account,payload)
@@ -61,19 +116,33 @@ function GetEpicSettings(account)
   local c=read(account)
   return json.encode({connected=type(c.refreshToken)=='string'and c.refreshToken~='',accountId=c.accountId or''})
 end
+local function jsonAuthorizationCode(value,depth)
+  if type(value)~='table' or (depth or 0)>8 then return nil end
+  for key,item in pairs(value) do
+    local normalized=tostring(key):lower():gsub('[^%w]','')
+    if (normalized=='authorizationcode' or normalized=='code') and type(item)=='string' and item~='' then return item end
+  end
+  for _,item in pairs(value) do
+    if type(item)=='table' then local found=jsonAuthorizationCode(item,(depth or 0)+1);if found then return found end end
+  end
+end
 function ConnectEpic(payload)
   local ok,req=pcall(json.decode,payload or'');if not ok or type(req)~='table'or not validAccount(req.account)then return '{"error":"Invalid Steam account."}'end
   local code=type(req.code)=='string'and req.code:match('^%s*(.-)%s*$')or''
-  code=code:match('[?&]code=([^&]+)')or code:match('authorizationCode[%s"=:]+([%w_%.%-]+)')or code
+  local jsonOk,jsonValue=pcall(json.decode,code)
+  if jsonOk then code=jsonAuthorizationCode(jsonValue)or code end
+  code=code:match('[?&]code=([^&]+)')or code:match('[?&]authorizationCode=([^&]+)')or code:match('authorizationCode[%s"=:]+([%w_%.%-]+)')or code
   if code==''or #code>4096 then return '{"error":"Paste the authorization code shown by Epic."}'end
   local tokens=tokenPost('grant_type=authorization_code&code='..formEncode(code)..'&token_type=eg1')
   if not tokens or not applyToken(req.account,tokens)then return '{"error":"Epic could not authorize this code. Try connecting again."}'end
   accountStates[req.account]=nil;assetCache[req.account]=nil
+  if InvalidateAchievementSourceDiscovery then InvalidateAchievementSourceDiscovery(req.account) end
   return GetEpicSettings(req.account)
 end
 function DisconnectEpic(account)
   if not validAccount(account)then return '{"error":"Invalid Steam account."}'end
   save(account,{});accountStates[account]=nil;assetCache[account]=nil
+  if InvalidateAchievementSourceDiscovery then InvalidateAchievementSourceDiscovery(account) end
   return GetEpicSettings(account)
 end
 
@@ -199,7 +268,8 @@ local playerQuery=[[query playerProfileAchievementsByProductId($EpicAccountId: S
 local function graph(token,account,query,variables)
   local body=json.encode({query=query,variables=variables})
   local res=epicRequest(graphUrl,token,account,'POST',body)
-  local data=decode(res);return data and data.data
+  local data=decode(res)
+  if data and not data.errors then return data.data end
 end
 local function timestamp(value)
   if type(value)~='string'then return nil end
@@ -211,13 +281,34 @@ local function timestamp(value)
 end
 function FindEpicAchievements(game,steamAccount)
   if type(game)~='table'or not validAccount(steamAccount)then return nil end
+  local appid=string.format('%.0f',tonumber(game.appid) or 0)
+  local entries=negatives()
+  for _,shortcuts in pairs(entries) do
+    if type(shortcuts)=='table' and shortcuts[appid] then return nil end
+  end
   local token,s=state(steamAccount);if not token then return nil end
   local assets=assetsFor(steamAccount,token.accessToken,s);if not assets then return nil end
   local asset=matchAsset(assets,game)
   if not asset or type(asset.namespace)~='string'or asset.namespace==''then return nil end
+  local gameKey=asset.namespace
+  local pending='reset:'..appid
+  if entries[pending] then
+    entries[pending]=nil
+    if entries[gameKey]==true then entries[gameKey]=nil end
+    saveNegatives(entries)
+  end
+  if entries[gameKey] then
+    rememberNegative(gameKey,appid)
+    return nil
+  end
   local schemaData=graph(token.accessToken,token.accountId,schemaQuery,{SandboxId=asset.namespace,Locale='pt-BR'})
   local schema=schemaData and schemaData.Achievement and schemaData.Achievement.productAchievementsRecordBySandbox
-  if type(schema)~='table'or type(schema.achievements)~='table'or #schema.achievements==0 then return nil end
+  if not schemaData then return nil end
+  if type(schema)=='table' and type(schema.achievements)=='table' and next(schema.achievements)==nil then
+    rememberNegative(gameKey,appid)
+    return nil
+  end
+  if type(schema)~='table' or type(schema.achievements)~='table' then return nil end
   local items,unlocks={},{}
   for _,entry in ipairs(schema.achievements)do
     local a=entry and entry.achievement
@@ -248,12 +339,12 @@ local frontend = [==========[
     const [connected,setConnected]=React.useState(false),[code,setCode]=React.useState(''),[busy,setBusy]=React.useState(false),[status,setStatus]=React.useState('');
     React.useEffect(()=>{let active=true;if(account)rpc('GetEpicSettings',{account}).then(data=>{if(active)setConnected(data?.connected===true);}).catch(()=>{if(active)setStatus('Could not load Epic connection status.');});return()=>{active=false;};},[account]);
     async function connect(){
-      if(!code.trim()){try{window.open('https://www.epicgames.com/id/api/redirect?clientId=34a02cf8f4414e29b15921876da36f9a&responseType=code','_blank','noopener');setStatus('Sign in on the Epic page, copy the authorization code, then paste it above.');}catch{setStatus('Paste the authorization code above and click Connect Epic.');}return;}
+      if(!code.trim()){try{window.open('https://www.epicgames.com/id/api/redirect?clientId=34a02cf8f4414e29b15921876da36f9a&responseType=code','_blank','noopener');setStatus('Sign in to Epic. Copy the JSON response from the page and paste it here, or copy just its authorizationCode value.');}catch{setStatus('Paste the Epic JSON response or its authorizationCode value, then click Connect Epic.');}return;}
       setBusy(true);setStatus('');try{const data=await rpc('ConnectEpic',{payload:JSON.stringify({account,code:code.trim()})});if(!data||data.error)throw Error(data?.error||'Could not connect Epic.');setConnected(data.connected===true);setCode('');setStatus('Epic account connected.');window.PhalkNonSteamLibrary?.refresh?.();}catch(e){setStatus(e.message||'Could not connect Epic.');}finally{setBusy(false);}
     }
     async function disconnect(){setBusy(true);try{await rpc('DisconnectEpic',{account});setConnected(false);setCode('');setStatus('Epic account disconnected.');window.PhalkNonSteamLibrary?.refresh?.();}catch(e){setStatus(e.message||'Could not disconnect Epic.');}finally{setBusy(false);}}
     const ui=useSettingsUI();
-    return ui.section('Epic Games Achievements',ui.status('Connect your Epic account to fetch achievements only.'),ui.text('Epic authorization code',code,setCode,{autoComplete:'off',placeholder:'Paste the code from the Epic login page'}),h('div',{style:formStyles.actions},ui.button(connected?'Reconnect Epic':'Connect Epic',{primary:true,disabled:!account||busy,onClick:connect}),connected?ui.button('Disconnect',{disabled:busy,onClick:disconnect}):null),ui.status(status,{role:'status','aria-live':'polite'}));
+    return ui.section('Epic Games',ui.status('Status: '+(connected?'Connected':'Not Connected'),{style:{color:connected?'#65c466':'#e06c75'}}),ui.status('Sign in to Epic, then paste the JSON shown on the page. You can also paste only its authorizationCode value.'),ui.text('Epic JSON or authorizationCode',code,setCode,{autoComplete:'off',placeholder:'Paste the JSON or authorizationCode'}),h('div',{style:formStyles.actions},ui.button(connected?'Reconnect Epic':'Connect Epic',{primary:true,disabled:!account||busy,onClick:connect}),connected?ui.button('Disconnect',{disabled:busy,onClick:disconnect}):null),ui.status(status,{role:'status','aria-live':'polite'}));
   }
 ]==========]
 -- END FRONTEND
