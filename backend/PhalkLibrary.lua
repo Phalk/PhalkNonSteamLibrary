@@ -2344,7 +2344,7 @@ const PluginEntryPointMain = () => ({default: function start() {
           ui.status(status,{role:'status','aria-live':'polite'})));
     }
     window.MILLENNIUM_SIDEBAR_NAVIGATION_PANELS ||= {};
-    settingsPanel={title:'Phalk Non-Steam Library',icon:h('span',{'aria-hidden':true},'Ã¢Å¡â„¢'),content:h(Settings)};
+    settingsPanel={title:'Phalk Non-Steam Library',icon:window.SP_REACT.createElement(window.MILLENNIUM_API.IconsModule.Settings,null),content:h(Settings)};
     window.MILLENNIUM_SIDEBAR_NAVIGATION_PANELS[pluginName]=settingsPanel;
   }
   function removeLibrarySettings() {
