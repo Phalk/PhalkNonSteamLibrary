@@ -2527,36 +2527,75 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   // Adapt only shortcut controller metadata; restore the original values on unload.
   let controllerTimer,controllerMap,controllerMapUndo;
-  let controllerPanelDetails,controllerPanelStore,controllerPanelStoreUndo;
+  let controllerPanelStore,controllerPanelStoreUndo;
+  const controllerPanelRecords=new Map();
   function restoreControllerPanel(){
-    const saved=controllerPanelDetails;controllerPanelDetails=undefined;
-    if(saved&&saved.details.bStorePagePublished===true)
-      saved.details.bStorePagePublished=saved.published;
+    for(const [data,record] of controllerPanelRecords){
+      record.dispose?.();
+      if(record.modified&&data.details?.bStorePagePublished===true){
+        data.details={...data.details,bStorePagePublished:record.original};
+      }
+    }
+    controllerPanelRecords.clear();
   }
-  function syncControllerPanel(id,publishedDetails){
+  function prepareControllerDetails(record,details){
+    if(!details||stopped)return;
+    if(details.bStorePagePublished!==true){
+      record.original=details.bStorePagePublished;
+      details.bStorePagePublished=true;
+      record.modified=true;
+    }
+  }
+  function attachControllerObserver(id,data){
+    if(!data||stopped||(Number(id)>>>0)<0x80000000||controllerPanelRecords.has(data))return;
+    const record={modified:false};
+    controllerPanelRecords.set(data,record);
+    // Steam and playtime overrides both replace this MobX property. Intercept
+    // the assignment before observers run, including existing subscriptions.
+    const admin=Object.getOwnPropertySymbols(data).map(key=>data[key])
+      .find(value=>value?.values_?.has?.('details')&&typeof value.intercept_==='function');
+    record.dispose=admin?.intercept_(change=>{
+      if(change.name==='details'&&change.newValue){
+        try{prepareControllerDetails(record,change.newValue);}
+        catch(e){log('Controller panel update',e);}
+      }
+      return change;
+    });
+  }
+  function syncControllerPanel(id,data){
     const key=Number(id)>>>0;
-    const data=key>=0x80000000?window.appDetailsStore?.m_mapAppData?.get(key):undefined;
-    const details=publishedDetails||data?.details;
-    if(controllerPanelDetails?.details!==details)restoreControllerPanel();
-    if(!details||controllerPanelDetails||details.bStorePagePublished===true)return;
-    controllerPanelDetails={details,published:details.bStorePagePublished};
-    details.bStorePagePublished=true;
+    if(key<0x80000000||stopped)return;
+    const map=window.appDetailsStore?.m_mapAppData;
+    data=data||map?.get(key)||map?.get(key|0);
+    if(!data)return;
+    if(!controllerPanelRecords.has(data))attachControllerObserver(key,data);
+    if(data.details&&data.details.bStorePagePublished!==true){
+      // Replace the reference so an already mounted panel renders again.
+      const next={...data.details};
+      prepareControllerDetails(controllerPanelRecords.get(data),next);
+      data.details=next;
+    }
   }
   function watchControllerPanelDetails(){
     const store=window.appDetailsStore;
     if(store===controllerPanelStore)return;
-    controllerPanelStoreUndo?.();controllerPanelStoreUndo=undefined;controllerPanelStore=store;
-    if(typeof store?.AppDetailsChanged!=='function')return;
-    const original=store.AppDetailsChanged;
-    function publishShortcutControllerPanel(details,...args){
-      try{
-        const id=Number(details?.unAppID)>>>0;
-        if(id>=0x80000000&&id===(Number(viewedApp())>>>0))syncControllerPanel(id,details);
-      }catch(e){log('Controller panel details',e);}
-      return original.call(this,details,...args);
+    controllerPanelStoreUndo?.();
+    restoreControllerPanel();
+    controllerPanelStoreUndo=undefined;
+    controllerPanelStore=store;
+    if(typeof store?.GetAppData!=='function')return;
+    const original=store.GetAppData;
+    function getControllerData(id,...args){
+      const data=original.call(this,id,...args);
+      try{if(data&&!controllerPanelRecords.has(data))syncControllerPanel(id,data);}
+      catch(e){log('Controller panel details',e);}
+      return data;
     }
-    store.AppDetailsChanged=publishShortcutControllerPanel;
-    controllerPanelStoreUndo=()=>{if(store.AppDetailsChanged===publishShortcutControllerPanel)store.AppDetailsChanged=original;};
+    store.GetAppData=getControllerData;
+    controllerPanelStoreUndo=()=>{
+      if(store.GetAppData===getControllerData)store.GetAppData=original;
+    };
+    for(const [id,data] of store.m_mapAppData||[])syncControllerPanel(id,data);
   }
   const controllerSaved=new WeakMap(), controllerCache=new Map(), controllerPending=new Set(), controllerRetry=new Map();
   const controllerCategoryIds=[28,18,55,56,57,58,59,60];
@@ -2568,6 +2607,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   function controllerTarget(app){
     const id=Number(app?.appid)>>>0;if(id<0x80000000)return;
+    if(!stopped)installShortcutClassification(app);
     const current=controllerValues(app);if(!current)return;
     const old=controllerSaved.get(app),original={categories:new Set(current.categories),support:current.support};
     if(old){
@@ -2583,11 +2623,10 @@ const PluginEntryPointMain = () => ({default: function start() {
     const real=source&&Number(source.appid)===native?source:null;
     const cached=native&&!real?cachedControllerDetails(native):null;
     if(native&&!real&&(!cached||Date.now()-cached.at>=86400000))controllerDetails(native);
-    if(native&&!real&&!cached)return {current,original,written:original,restore:true};
-    const has=key=>native?(real?!!real.BHasStoreCategory?.(key):cached.categories.has(key)):key===28;
+    const has=key=>native?(real?!!real.BHasStoreCategory?.(key):cached?cached.categories.has(key):key===28):key===28;
     const categories=new Set(original.categories);
     for(const key of controllerCategoryIds){if(has(key))categories.add(key);else categories.delete(key);}
-    const support=native&&real&&Number.isFinite(real.xbox_controller_support)?real.xbox_controller_support:categories.has(28)?2:categories.has(18)?1:0;
+    const support=native&&real&&Number.isFinite(real.xbox_controller_support)&&real.xbox_controller_support>=0?real.xbox_controller_support:categories.has(28)?2:categories.has(18)?1:0;
     return {current,original,written:{categories,support}};
   }
   function writeController(app,target){
@@ -2747,7 +2786,7 @@ const PluginEntryPointMain = () => ({default: function start() {
           ui.status(status,{role:'status','aria-live':'polite'})));
     }
     window.MILLENNIUM_SIDEBAR_NAVIGATION_PANELS ||= {};
-    settingsPanel={title:'Phalk Non-Steam Library',icon:h('span',{'aria-hidden':true},'⚙'),content:h(Settings)};
+    settingsPanel={title:'Phalk Non-Steam Library',icon:h('span',{'aria-hidden':true},'Ã¢Å¡â„¢'),content:h(Settings)};
     window.MILLENNIUM_SIDEBAR_NAVIGATION_PANELS[pluginName]=settingsPanel;
   }
   function removeLibrarySettings() {
@@ -2765,6 +2804,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   window.PhalkNonSteamLibrary={refresh:()=>scan(true),setPlaytimeOverride:publishPlaytimeOverride,formStyles,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearMusicMenus();menuOrderPatch?.unpatch?.();menuOrderPatch=undefined;clearTimeout(runningTimer);runningSessions.clear();clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
+  try{watchControllerPanelDetails();}catch(e){log('Controller panel initialization',e);}
   log('Standalone frontend started');
   scheduleControllerSync();
   panelTimer=setTimeout(watchSelectedShortcut,0);

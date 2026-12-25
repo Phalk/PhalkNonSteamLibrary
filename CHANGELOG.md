@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.6
+
+- Fixed inconsistent controller widget visibility when switching between games.
+
+
 ## 0.0.5
 
 - Synced friends' gameplay information for linked non-Steam games.
