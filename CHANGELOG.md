@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.5
+
+- Synced friends' gameplay information for linked non-Steam games.
+- Improved controller support metadata and its display in Steam's controller panel for non-Steam shortcuts.
+
 ## 0.0.4
 
 - Added a playtime editor for non-Steam shortcuts, including total playtime, the last two weeks, and last played time.
