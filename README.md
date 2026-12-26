@@ -4,6 +4,8 @@ Phalk Non-Steam Library is a **Millennium plugin** that adds achievement, playti
 
 Steam renders the library and activity views using the data the plugin provides. The plugin also adds settings and game-properties pages, plus a small submenu in the game's context menu. **It does not inject custom CSS into Steam.**
 
+**EVERYTHING WORKS ON BOTH DESKTOP AND BIGPICTURE MODE!**
+
 - **Achievements and playtime:** View progress from local files, GOG, Epic Games, and RetroAchievements. Steam notifications are available for new local, GOG, Epic, and RetroAchievements unlocks while their shortcut game is running.
 - **Epic Games Library Management:** Install, uninstall and manage your Epic Games library straight from Steam.
 - **Game details and links:** Link a shortcut to its Steam counterpart or import details and media from IGDB. Edit the link and game details in the game's properties. Per-game options can disable automatic linking and music playback.
