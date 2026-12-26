@@ -151,14 +151,21 @@ const PluginEntryPointMain = () => ({default: function start() {
 // ================================================================
 // BEGIN: HomePlaytime / Saved playtime and overview updates
 // ================================================================
-  const playOriginal=new Map(),playPatches=new Map(); let playTimes={},playOverrides={},playAccount,playTimer,playMap,playMapUndo,playDiskAt=0,playDiskReady=false;
+  const playOriginal=new Map(),playPatches=new Map(),externalPlaytimeDetails=new Map(); let playTimes={},playOverrides={},playAccount,playTimer,playMap,playMapUndo,playDiskAt=0,playDiskReady=false;
   function loadPlaytimeOverrides(user){try{const value=JSON.parse(localStorage.getItem('PhalkNonSteamLibrary.playtime.'+user)||'{}');return value&&typeof value==='object'&&!Array.isArray(value)?value:{};}catch{return {};}}
   // The library header reads AppDetails, independently of the overview used by home cards.
   const playDetails=new Map();
+  function playtimeDetailsValue(id,details){
+    const override=playOverrides[id|0];if(override)return override;
+    const imported=externalPlaytimeDetails.get(id|0);if(!imported)return undefined;
+    return {minutes:Math.max(Number(details?.nPlaytimeForever)||0,imported.minutes||0),
+      recent:details?.nPlaytimeLastTwoWeeks,
+      ...(imported.lastPlayed>Number(details?.rtLastTimePlayed||0)?{lastPlayed:imported.lastPlayed}:{})};
+  }
   function syncPlaytimeDetails(){
     const store=window.appDetailsStore;
     for(const [id,record] of playDetails){
-      if(store===record.store&&playOverrides[id|0])continue;
+      if(store===record.store&&playtimeDetailsValue(id,record.data.details)){record.update();continue;}
       record.subscription?.unregister();
       if(record.written&&record.data.details===record.written){
         record.data.details={...record.written,...record.original};
@@ -166,22 +173,24 @@ const PluginEntryPointMain = () => ({default: function start() {
       playDetails.delete(id);
     }
     if(!store?.GetAppData)return;
-    for(const key of Object.keys(playOverrides)){
+    for(const key of new Set([...Object.keys(playOverrides),...externalPlaytimeDetails.keys()])){
       const id=Number(key)>>>0;
       if(id<0x80000000)continue;
       const existing=playDetails.get(id);
       if(existing){existing.update();continue;}
-      const data=store.GetAppData(id);
+      const data=store.GetAppData(id)||store.GetAppData(id|0);
       if(!data)continue;
       const record={store,data};
       function update(){
-        const details=data.details,value=playOverrides[id|0];
+        const details=data.details,value=playtimeDetailsValue(id,details);
         if(stopped||!details||!value||playDetails.get(id)!==record)return;
         const {nPlaytimeForever,nPlaytimeLastTwoWeeks,rtLastTimePlayed}=details;
         if(record.written!==details)record.original={nPlaytimeForever,nPlaytimeLastTwoWeeks,rtLastTimePlayed};
-        if(nPlaytimeForever===value.minutes&&nPlaytimeLastTwoWeeks===value.recent&&rtLastTimePlayed===value.lastPlayed)return;
+        if(nPlaytimeForever===value.minutes&&nPlaytimeLastTwoWeeks===value.recent&&
+          (value.lastPlayed===undefined||rtLastTimePlayed===value.lastPlayed))return;
         // Replace the observable reference just as Steam does on AppDetailsChanged.
-        data.details={...details,nPlaytimeForever:value.minutes,nPlaytimeLastTwoWeeks:value.recent,rtLastTimePlayed:value.lastPlayed};
+        data.details={...details,nPlaytimeForever:value.minutes,nPlaytimeLastTwoWeeks:value.recent,
+          ...(value.lastPlayed===undefined?{}:{rtLastTimePlayed:value.lastPlayed})};
         record.written=data.details;
       }
       record.update=update;
@@ -203,10 +212,13 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(next!==native){original[name]=native;written[name]=next;}
       if(next!==current){app[name]=next;changed=true;}
     }
-    field('minutes_playtime_forever',override?.minutes,saved?.[0]);
+    const imported=externalPlaytimeDetails.get(id);
+    const total=imported?Math.max(Number(app.minutes_playtime_forever)||0,imported.minutes||0):undefined;
+    field('minutes_playtime_forever',override?.minutes??total,saved?.[0]);
     field('minutes_playtime_last_two_weeks',override?.recent,saved?.[1]);
-    field('rt_last_time_played',override?.lastPlayed);
-    field('rt_last_time_played_or_installed',override?.lastPlayed);
+    const lastPlayed=override?.lastPlayed??(imported?.lastPlayed>Number(app.rt_last_time_played||0)?imported.lastPlayed:undefined);
+    field('rt_last_time_played',lastPlayed);
+    field('rt_last_time_played_or_installed',lastPlayed);
     if(Object.keys(written).length)playOriginal.set(id,{app,original,written});
     else playOriginal.delete(id);
     return changed;
@@ -234,7 +246,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(!app){playOriginal.delete(id|0);continue;}
       if(!stopped)installPlaytime(app);
       const saved=playTimes[id|0], previous=playOriginal.get(id|0);
-      const needsPlaytime=playOverrides[id|0]||saved&&(!app.minutes_playtime_forever&&saved[0]||
+      const needsPlaytime=playOverrides[id|0]||externalPlaytimeDetails.has(id|0)||saved&&(!app.minutes_playtime_forever&&saved[0]||
         !app.minutes_playtime_last_two_weeks&&saved[1]);
       // Steam's full overview update initially inserts plain objects. Once
       // the home card has read one, editing its fields doesn't invalidate it.
@@ -256,18 +268,70 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(stopped||id<0x80000000||![minutes,recent,lastPlayed].every(Number.isInteger))return false;
     if(!playAccount){playAccount=String(account);playOverrides=loadPlaytimeOverrides(playAccount);}
     if(String(account)!==String(playAccount))return false;
+    externalPlaytimeDetails.delete(signed);
     const updated={...playOverrides,[signed]:{minutes,recent,lastPlayed}};
     localStorage.setItem('PhalkNonSteamLibrary.playtime.'+playAccount,JSON.stringify(updated));
     playOverrides=updated;
     syncPlaytimes(window.appStore?.m_mapApps,playTimes);
     return true;
   }
+  let externalPlaytimeFocus;
+  function watchExternalPlaytimeFocus(id){
+    const apps=window.appStore?.m_mapApps;
+    const key=playAccount&&id>=0x80000000&&(apps?.has(id)||apps?.has(id|0))?playAccount+':'+id:undefined;
+    if(key===externalPlaytimeFocus)return;
+    externalPlaytimeFocus=key;
+    if(key)syncFocusedExternalPlaytime(id);
+  }
+  const externalPlaytimeInFlight=new Set();
+  async function syncFocusedExternalPlaytime(appid){
+    const id=Number(appid)>>>0;
+    const user=String((window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.()||'');
+    if(id<0x80000000||!user)return;
+    const key=user+':'+id;if(externalPlaytimeInFlight.has(key))return;
+    externalPlaytimeInFlight.add(key);
+    try{
+      const focused=()=>!stopped&&viewedApp()===id&&playAccount===user&&
+        String((window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.()||'')===user;
+      const result=await rpc('GetExternalPlaytime',{payload:JSON.stringify({account:user,appid:id})});
+      if(result?.error)throw Error(result.error);
+      const minutes=Number(result?.minutes),lastPlayed=Number(result?.last_played)||0,signed=id|0;
+      if(!focused()||!Number.isInteger(minutes)||minutes<0)return;
+      const apps=window.appStore?.m_mapApps,app=apps?.get(id)||apps?.get(signed);
+      const store=window.appDetailsStore;
+      const details=(store?.GetAppData?.(id)||store?.GetAppData?.(signed))?.details;
+      const localMinutes=Math.max(Number(app?.minutes_playtime_forever)||0,Number(details?.nPlaytimeForever)||0,
+        playOverrides[signed]?.minutes||0,playTimes[signed]?.[0]||0);
+      const localLastPlayed=Math.max(Number(app?.rt_last_time_played)||0,Number(app?.rt_last_time_played_or_installed)||0,
+        Number(details?.rtLastTimePlayed)||0,Number(playOverrides[signed]?.lastPlayed)||0,Number(externalPlaytimeDetails.get(signed)?.lastPlayed)||0);
+      const importMinutes=minutes>localMinutes?minutes:localMinutes;
+      const importLastPlayed=lastPlayed>localLastPlayed?lastPlayed:undefined;
+      if(minutes<=localMinutes&&!importLastPlayed)return;
+      const request={account:user,appid:id,minutes:importMinutes,last_played:importLastPlayed,increaseOnly:true};
+      const saved=await rpc('SavePlaytimeOverride',{payload:JSON.stringify(request)});
+      if(!saved?.ok)throw Error(saved?.error||'Could not save external playtime.');
+      if(!focused())return;
+      const total=Math.max(importMinutes,Number(saved.minutes)||0);
+      const latest=Math.max(lastPlayed,Number(saved.last_played)||0,localLastPlayed);
+      const updated={...playTimes,[signed]:[total,playTimes[signed]?.[1]||0]};
+      const override=playOverrides[signed];
+      if(override&&(override.minutes<total||latest>Number(override.lastPlayed||0))){
+        publishPlaytimeOverride(user,id,Math.max(override.minutes,total),override.recent,Math.max(override.lastPlayed||0,latest));
+      }else if(!override){
+        externalPlaytimeDetails.set(signed,{minutes:total,lastPlayed:latest});
+      }
+      cacheWrite('HomePlaytime.'+user,updated);
+      syncPlaytimes(apps,updated);
+      log('External playtime',result.source,id,total,'minutes',latest?'last played '+latest:undefined);
+    }catch(error){console.warn('[PhalkLocalAchievements] external playtime import',error);}
+    finally{externalPlaytimeInFlight.delete(key);}
+  }
   function stopHomePlaytime(){
     clearTimeout(playTimer);
     playMapUndo?.();
     for(const undo of playPatches.values())undo();
     playPatches.clear();
-    playOverrides={};
+    playOverrides={};externalPlaytimeDetails.clear();
     syncPlaytimes(window.appStore?.m_mapApps,{});
   }
   function watchPlaytimeMap(apps){
@@ -289,7 +353,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(!user)return;
       const key='HomePlaytime.'+user;
       if(playAccount!==user){
-        playOverrides={};syncPlaytimes(apps,{});playAccount=user;playDiskAt=0;playDiskReady=false;
+        playOverrides={};externalPlaytimeDetails.clear();syncPlaytimes(apps,{});playAccount=user;playDiskAt=0;playDiskReady=false;
         playOverrides=loadPlaytimeOverrides(user);
         const saved=cacheRead(key);
         syncPlaytimes(apps,saved&&typeof saved==='object'&&!Array.isArray(saved)?saved:{});
@@ -472,7 +536,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   function watchSelectedShortcut(){
     if(stopped)return;clearTimeout(panelTimer);
-    try{installActivityLinks();installFriendsGameplayInfo();watchControllerPanelDetails();const id=viewedApp(),changed=lastSelection!==id;if(changed)lastSelection=id;syncSelectedController(id);syncControllerPanel(id);if(changed){if(id>0)prepareSelected(id,true);if(id>=0x80000000){const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed(true);}}}
+    try{installActivityLinks();installFriendsGameplayInfo();watchControllerPanelDetails();const id=viewedApp(),changed=lastSelection!==id;watchExternalPlaytimeFocus(id);if(changed)lastSelection=id;syncSelectedController(id);syncControllerPanel(id);if(changed){if(id>0)prepareSelected(id,true);if(id>=0x80000000){const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed(true);}}}
     catch(e){log('Selected shortcut',e);}finally{if(!stopped)panelTimer=setTimeout(watchSelectedShortcut,100);}
   }
 // ================================================================

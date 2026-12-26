@@ -209,6 +209,45 @@ function FindGOGAchievements(game,steamAccount)
   return{appid=string.format('%.0f',tonumber(game.appid)or 0),source='gog',key=productId,title=game.name,achievements=items,unlocks=unlocks}
 end
 
+function GetGOGPlaytime(game,steamAccount)
+  if type(game)~='table'or not validAccount(steamAccount)then return nil end
+  local productId=product(game);if not productId then return nil end
+  local token=state(steamAccount);if not token then return nil end
+  local url='https://gameplay.gog.com/games/'..encode(productId)..'/users/'..encode(token.userId)..'/sessions'
+  local headers={Accept='application/json',Authorization='Bearer '..token.accessToken,['User-Agent']='PhalkNonSteamLibrary'}
+  local response=request('GET',url,nil,headers)
+  local status=response and tonumber(response.status)
+  if status==401 or status==403 then
+    token=forceRefresh(steamAccount);if not token then return nil end
+    headers.Authorization='Bearer '..token.accessToken
+    response=request('GET',url,nil,headers)
+  end
+  local data=decode(response);local minutes=data and tonumber(data.time_sum)
+  if not minutes or minutes<0 or minutes>2147483647 then return nil end
+  local lastPlayed
+  local sessions=data and (data.items or data.sessions or data.records)
+  if type(sessions)=='table' then
+    for _,session in ipairs(sessions) do
+      if type(session)=='table' then
+        local raw=session.session_date or session.started_at or session.startedAt or session.start_time or session.startTime or session.date
+        local stamp=tonumber(raw)
+        if not stamp and type(raw)=='string' then
+          local y,m,d,h,mi,s=raw:match('^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)')
+          if y then
+            local ok,value=pcall(os.time,{year=tonumber(y),month=tonumber(m),day=tonumber(d),hour=tonumber(h),min=tonumber(mi),sec=tonumber(s),isdst=false})
+            if ok then stamp=value end
+          end
+        end
+        if stamp and stamp>0 then
+          if stamp>100000000000 then stamp=math.floor(stamp/1000) end
+          if stamp> (lastPlayed or 0) then lastPlayed=math.floor(stamp) end
+        end
+      end
+    end
+  end
+  return math.floor(minutes),lastPlayed
+end
+
 -- BEGIN FRONTEND
 local frontend = [==========[
   function GOGAchievementsSettings(){

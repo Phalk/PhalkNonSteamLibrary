@@ -9,7 +9,7 @@ local libraryUrl='https://library-service.live.use1a.on.epicgames.com/library/ap
 local graphUrl='https://launcher.store.epicgames.com/graphql'
 local loginUrl='https://www.epicgames.com/id/api/redirect?clientId=34a02cf8f4414e29b15921876da36f9a&responseType=code'
 local basic='MzRhMDJjZjhmNDQxNGUyOWIxNTkyMTg3NmRhMzZmOWE6ZGFhZmJjY2M3Mzc3NDUwMzlkZmZlNTNkOTRmYzc2Y2Y='
-local accountStates,assetCache,installedNameCache={},{},{}
+local accountStates,assetCache,installedNameCache,epicPlaytimeCache={},{},{},{}
 local negativeAchievementCache
 local function negatives()
   if negativeAchievementCache then return negativeAchievementCache end
@@ -240,6 +240,7 @@ local function launchAppName(game)
   return launch:match('[?&]app[Nn]ame=([%w_%-]+)')
     or launch:match('com%.epicgames%.launcher://apps/([%w_%-]+)')
     or launch:match('%-epicapp=([%w_%-]+)')
+    or launch:match('[Ll]egendary%.exe.-%slaunch%s+"?([%w%._%-]+)')
 end
 local function matchAsset(items,game)
   local appName=launchAppName(game)or installedAppName(game)
@@ -262,6 +263,56 @@ local function matchAsset(items,game)
     end
   end
   return found
+end
+function GetEpicPlaytime(game,steamAccount)
+  if type(game)~='table'or not validAccount(steamAccount)then return nil end
+  local token,s=state(steamAccount);if not token then return nil end
+  local appName=launchAppName(game) or installedAppName(game)
+  if not appName then
+    local assets=assetsFor(steamAccount,token.accessToken,s);if not assets then return nil end
+    local asset=matchAsset(assets,game)
+    appName=asset and asset.appName
+  end
+  if type(appName)~='string' or appName=='' then return nil end
+  local now=os.time();local cached=epicPlaytimeCache[steamAccount]
+  local totals
+  if cached and cached.token==token.accessToken and now-cached.at<60 then
+    totals=cached.totals
+  else
+    local url='https://library-service.live.use1a.on.epicgames.com/library/api/public/playtime/account/'..urlEncode(token.accountId)..'/all'
+    local response=epicRequest(url,token.accessToken,token.accountId)
+    if not response or tonumber(response.status)~=200 or type(response.body)~='string'or #response.body>12*1024*1024 then return nil end
+    local ok,data=pcall(json.decode,response.body);if not ok or type(data)~='table'then return nil end
+    local records=type(data.records)=='table'and data.records or type(data.items)=='table'and data.items or data
+    totals={}
+    for _,record in ipairs(records)do
+      if type(record)=='table'and type(record.artifactId)=='string'then
+        local seconds=tonumber(record.totalTime)
+        if seconds and seconds>0 then
+          local rawLast=record.lastPlayed or record.last_played or record.lastPlayedAt or record.last_played_at or record.lastSession or record.last_session
+          local lastPlayed=tonumber(rawLast)
+          if not lastPlayed and type(rawLast)=='string' then
+            local y,m,d,h,mi,s=rawLast:match('^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)')
+            if y then
+              local ok,value=pcall(os.time,{year=tonumber(y),month=tonumber(m),day=tonumber(d),hour=tonumber(h),min=tonumber(mi),sec=tonumber(s),isdst=false})
+              if ok then lastPlayed=value end
+            end
+          end
+          if lastPlayed and lastPlayed>100000000000 then lastPlayed=math.floor(lastPlayed/1000) end
+          local previous=totals[record.artifactId]
+          if type(previous)=='table' then
+            if seconds>previous.seconds then previous.seconds=seconds end
+            if lastPlayed and lastPlayed>(previous.lastPlayed or 0) then previous.lastPlayed=math.floor(lastPlayed) end
+          else totals[record.artifactId]={seconds=seconds,lastPlayed=lastPlayed} end
+        end
+      end
+    end
+    epicPlaytimeCache[steamAccount]={token=token.accessToken,at=now,totals=totals}
+  end
+  local record=totals[appName]
+  if not record then for id,value in pairs(totals)do if id:lower()==appName:lower()then record=value;break end end end
+  if type(record)=='number' then return math.floor(record/60) end
+  return math.floor(((record and record.seconds)or 0)/60),record and record.lastPlayed or nil
 end
 local schemaQuery=[[query Achievement($SandboxId: String!, $Locale: String!) { Achievement { productAchievementsRecordBySandbox(sandboxId: $SandboxId, locale: $Locale) { productId achievements { achievement { name hidden unlockedDisplayName unlockedDescription unlockedIconLink lockedIconLink XP rarity { percent } } } } } }]]
 local playerQuery=[[query playerProfileAchievementsByProductId($EpicAccountId: String!, $ProductId: String!) { PlayerProfile { playerProfile(epicAccountId: $EpicAccountId) { productAchievements(productId: $ProductId) { ... on PlayerProductAchievementsResponseSuccess { data { playerAchievements { playerAchievement { achievementName unlocked unlockDate } } } } } } } }]]
