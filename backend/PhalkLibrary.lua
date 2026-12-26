@@ -2428,20 +2428,20 @@ const PluginEntryPointMain = () => ({default: function start() {
       }
       const ui=useSettingsUI();
       const checkbox=(key,label)=>ui.toggle(label,settings[key],value=>change(key,value));
-      const accordion=(label,description,...children)=>h('details',{className:'DialogSettingsSection DialogControlsSection',style:{...formStyles.section,padding:'12px 16px',borderRadius:'4px'}},
+      const accordion=(label,description,...children)=>h('details',{open:label==='Library preferences',className:'DialogSettingsSection DialogControlsSection',style:{...formStyles.section,padding:'12px 16px',borderRadius:'4px'}},
         h('summary',{className:'DialogControlsSectionHeader',style:{cursor:'pointer',fontWeight:600,userSelect:'none'}},label),
         description?ui.status(description):null,...children);
       const Music=window.BigPictureGameMusic?.SettingsPanel;
       return h('div',{style:formStyles.page},
         ui.heading('Phalk Library','h2'),
-        ui.section('Achievement notifications',
+        ui.section('Library preferences',
+          checkbox('autoLink','Automatically link shortcuts to Steam games')),
+        accordion('Achievement notifications','',
           checkbox('achievementToasts','Show achievement notifications during gameplay'),
           ui.button(testing?'Finding an achievement...':'Test popup',{primary:true,disabled:testing,onClick:test}),
           ui.status(status,{role:'status','aria-live':'polite'})),
         accordion('External accounts','',
           h(EpicAchievementsSettings),h(GOGAchievementsSettings),h(RetroAchievementsSettings)),
-        accordion('Library preferences','',
-          checkbox('autoLink','Automatically link shortcuts to Steam games')),
         accordion('Game music','',
           Music?h(Music):ui.status('Game music is unavailable.')),
         window.PhalkEpicGames?.settingsSection?.(),

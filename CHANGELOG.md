@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+- Added an opt-in Epic auto-add setting that runs the same library synchronization as Add all on plugin startup and every five minutes.
+- Preserved custom Steam shortcut icons during Epic library synchronization, while applying the Epic icon to new shortcuts and shortcuts using the default icon.
+
 ## 0.1.0
 - Added an optional Epic Games library module powered by Legendary, with Epic account credentials reused from achievement settings.
 - Added Epic game import, install, launch, and uninstall through Steam, plus shortcut cleanup and existing-install import from game context menus.

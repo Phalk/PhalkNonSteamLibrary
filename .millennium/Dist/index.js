@@ -2917,20 +2917,20 @@ const PluginEntryPointMain = () => ({default: function start() {
       }
       const ui=useSettingsUI();
       const checkbox=(key,label)=>ui.toggle(label,settings[key],value=>change(key,value));
-      const accordion=(label,description,...children)=>h('details',{className:'DialogSettingsSection DialogControlsSection',style:{...formStyles.section,padding:'12px 16px',borderRadius:'4px'}},
+      const accordion=(label,description,...children)=>h('details',{open:label==='Library preferences',className:'DialogSettingsSection DialogControlsSection',style:{...formStyles.section,padding:'12px 16px',borderRadius:'4px'}},
         h('summary',{className:'DialogControlsSectionHeader',style:{cursor:'pointer',fontWeight:600,userSelect:'none'}},label),
         description?ui.status(description):null,...children);
       const Music=window.BigPictureGameMusic?.SettingsPanel;
       return h('div',{style:formStyles.page},
         ui.heading('Phalk Library','h2'),
-        ui.section('Achievement notifications',
+        ui.section('Library preferences',
+          checkbox('autoLink','Automatically link shortcuts to Steam games')),
+        accordion('Achievement notifications','',
           checkbox('achievementToasts','Show achievement notifications during gameplay'),
           ui.button(testing?'Finding an achievement...':'Test popup',{primary:true,disabled:testing,onClick:test}),
           ui.status(status,{role:'status','aria-live':'polite'})),
         accordion('External accounts','',
           h(EpicAchievementsSettings),h(GOGAchievementsSettings),h(RetroAchievementsSettings)),
-        accordion('Library preferences','',
-          checkbox('autoLink','Automatically link shortcuts to Steam games')),
         accordion('Game music','',
           Music?h(Music):ui.status('Game music is unavailable.')),
         window.PhalkEpicGames?.settingsSection?.(),
@@ -3494,7 +3494,7 @@ musicModule.default();
   const installPathKey='PhalkNonSteamLibrary.epicGames.installPath.v1';
   const api=window.MILLENNIUM_API;
   const appIds=new Map();
-  let games=[], defaultInstallPath='', configuredInstallPath='', stopped=false, patchUndo=[], statusTimer, menuTimer, settingsTimer, startTimer, lastJob, settingsSection;
+  let games=[], defaultInstallPath='', configuredInstallPath='', autoAddNewGamesEnabled=false, stopped=false, patchUndo=[], statusTimer, menuTimer, settingsTimer, startTimer, autoAddLoadTimer, autoAddTimer, lastJob, settingsSection, addAllRunning=false, autoAddRunning=false;
   try { for(const [name,id] of Object.entries(JSON.parse(localStorage.getItem(storageKey)||'{}'))) appIds.set(name,Number(id)>>>0); } catch {}
   const accountId=()=>String((window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.()||'');
   function rpc(action,extra={}) {
@@ -3744,6 +3744,14 @@ musicModule.default();
     const until=Date.now()+timeout;
     return new Promise(resolve=>{const check=()=>{if(window.appStore?.GetAppOverviewByAppID?.(id)||Date.now()>=until)return resolve();setTimeout(check,50);};check();});
   }
+  function isDefaultConhostIcon(icon,conhost){
+    const value=String(icon||'').trim().replace(/^"|"$/g,'').split(',')[0].replace(/\//g,'\\').toLowerCase();
+    // Steam can omit strShortcutIcon from app details even when a custom icon
+    // exists. Treat an empty field as unknown and preserve the current icon.
+    if(!value)return false;
+    const expected=String(conhost||'').replace(/\//g,'\\').toLowerCase();
+    return value===expected||value.endsWith('\\conhost.exe');
+  }
   async function updateShortcut(id,game,launch,isNew=false){
     const apps=window.SteamClient?.Apps;if(!apps)return;
     await waitForShortcut(id);
@@ -3755,32 +3763,74 @@ musicModule.default();
     apps.SetShortcutStartDir?.(id,game.installed?game.install_path||'':'');
     apps.SetShortcutLaunchOptions?.(id,args);
     if(launch.icon&&typeof apps.SetShortcutIcon==='function'){
-      let applyIcon=isNew;
-      if(!applyIcon){const details=await readShortcut(id);applyIcon=!!details&&!String(details.strShortcutIcon||'').trim();}
-      if(applyIcon)await apps.SetShortcutIcon(id,String(launch.icon));
+      if(isNew){
+        await apps.SetShortcutIcon(id,String(launch.icon));
+      }else{
+        const details=await readShortcut(id);
+        if(details&&isDefaultConhostIcon(details.strShortcutIcon,conhost))await apps.SetShortcutIcon(id,String(launch.icon));
+      }
     }
   }
   async function addAll(){
-    const list=await reload(true);
-    const currentCollection=window.collectionStore?.userCollections?.find(item=>item.displayName==='Epic Games');
-    if(currentCollection&&!currentCollection.AsDragDropCollection?.())throw Error('A collection named Epic Games already exists and cannot be edited. Rename it or choose a normal collection.');
-    const launch=await rpc('launcher');if(launch?.error)throw Error(launch.error);
-    const apps=window.SteamClient?.Apps;if(!apps?.AddShortcut)throw Error('Steam shortcut creation is unavailable.');
-    const conhost=String(launch.conhost).replace(/\//g,'\\');
-    let added=0;
-    for(const game of list){
-      if(appIds.has(game.app_name)&&window.appStore?.GetAppOverviewByAppID?.(appIds.get(game.app_name))){await updateShortcut(appIds.get(game.app_name),game,launch);continue;}
-      appIds.delete(game.app_name);
-      const id=await apps.AddShortcut(game.title,conhost,'','');
-      const normalized=Number(id)>>>0;if(!normalized)continue;
-      appIds.set(game.app_name,normalized);
-      await updateShortcut(normalized,game,launch,true);
-      added++;
-    }
-    saveIds();
-    await addToCollection([...appIds.values()]);
-    refreshSteam();
-    return added;
+    if(addAllRunning)throw Error('Epic library synchronization is already running.');
+    addAllRunning=true;
+    try{
+      const list=await reload(true);
+      const currentCollection=window.collectionStore?.userCollections?.find(item=>item.displayName==='Epic Games');
+      if(currentCollection&&!currentCollection.AsDragDropCollection?.())throw Error('A collection named Epic Games already exists and cannot be edited. Rename it or choose a normal collection.');
+      const launch=await rpc('launcher');if(launch?.error)throw Error(launch.error);
+      const apps=window.SteamClient?.Apps;if(!apps?.AddShortcut)throw Error('Steam shortcut creation is unavailable.');
+      const conhost=String(launch.conhost).replace(/\//g,'\\');
+      let added=0;
+      for(const game of list){
+        if(appIds.has(game.app_name)){
+          const existingId=appIds.get(game.app_name);
+          if(window.appStore?.GetAppOverviewByAppID?.(existingId)){
+            await updateShortcut(existingId,game,launch);
+            continue;
+          }
+        }
+        appIds.delete(game.app_name);
+        const id=await apps.AddShortcut(game.title,conhost,'','');
+        const normalized=Number(id)>>>0;if(!normalized)continue;
+        appIds.set(game.app_name,normalized);
+        await updateShortcut(normalized,game,launch,true);
+        added++;
+      }
+      saveIds();
+      await addToCollection([...appIds.values()]);
+      refreshSteam();
+      return added;
+    }finally{addAllRunning=false;}
+  }
+  const autoAddIntervalMs=5*60*1000;
+  function scheduleAutoAdd(delay=autoAddIntervalMs){
+    clearTimeout(autoAddTimer);
+    if(stopped||!autoAddNewGamesEnabled)return;
+    autoAddTimer=setTimeout(async()=>{await checkForNewGames();scheduleAutoAdd(autoAddIntervalMs);},delay);
+  }
+  async function checkForNewGames(){
+    if(stopped||!autoAddNewGamesEnabled||autoAddRunning||addAllRunning||starting||lastJob?.state==='running')return;
+    autoAddRunning=true;
+    try{await addAll();}catch(error){reportError(error);}finally{autoAddRunning=false;}
+  }
+  async function loadAutoAddPreference(){
+    if(stopped)return;
+    if(!accountId()){autoAddLoadTimer=setTimeout(loadAutoAddPreference,1000);return;}
+    try{
+      const value=await rpc('settings');
+      if(value?.error)throw Error(value.error);
+      autoAddNewGamesEnabled=value?.autoAddNewGames===true;
+      if(autoAddNewGamesEnabled)scheduleAutoAdd(0);
+    }catch{autoAddLoadTimer=setTimeout(loadAutoAddPreference,5000);}
+  }
+  async function saveAutoAddPreference(enabled){
+    const value=await rpc('set-auto-add',{enabled:enabled===true});
+    if(value?.error)throw Error(value.error);
+    autoAddNewGamesEnabled=value?.autoAddNewGames===true;
+    if(autoAddNewGamesEnabled)scheduleAutoAdd(0);
+    else clearTimeout(autoAddTimer);
+    return autoAddNewGamesEnabled;
   }
   async function addToCollection(ids){
     const collection=window.collectionStore;if(!collection||!ids.length)return;
@@ -3871,23 +3921,25 @@ musicModule.default();
     const React=window.SP_REACT;if(!React?.createElement)return;
     const h=React.createElement;
     function Panel(){
-      const [path,setPath]=React.useState(''),[legendaryExe,setLegendaryExe]=React.useState(''),[connected,setConnected]=React.useState(false),[busy,setBusy]=React.useState(false),[message,setMessage]=React.useState(''),[confirmRemove,setConfirmRemove]=React.useState(false);
-      const ui=window.PhalkNonSteamLibrary?.createSettingsUI?.(React)||{};
+      const [path,setPath]=React.useState(''),[legendaryExe,setLegendaryExe]=React.useState(''),[connected,setConnected]=React.useState(false),[autoAdd,setAutoAdd]=React.useState(false),[busy,setBusy]=React.useState(false),[message,setMessage]=React.useState(''),[confirmRemove,setConfirmRemove]=React.useState(false);
+      const ui=window.PhalkNonSteamLibrary?.useSettingsUI?.(React)||window.PhalkNonSteamLibrary?.createSettingsUI?.(React)||{};
       React.useEffect(()=>{
         const update=message=>setMessage(message);
         jobListeners.add(update);
         if(lastJob?.state==='running')update(lastJob.app_name+' ? '+lastJob.progress+'%');
         return ()=>jobListeners.delete(update);
       },[]);
-      React.useEffect(()=>{let active=true;rpc('settings').then(value=>{if(active){defaultInstallPath=String(value?.defaultInstallPath||'');configuredInstallPath=String(value?.installPath||'');setPath(savedInstallPath());setLegendaryExe(String(value?.legendaryPath||''));setConnected(value?.connected===true);setMessage(value?.connected?'Epic account connected.':'Connect Epic in External accounts first.');}}).catch(error=>{if(active)setMessage(error.message||String(error));});reload().catch(error=>{if(active)setMessage(error.message||String(error));});return()=>{active=false;};},[]);
+      React.useEffect(()=>{let active=true;rpc('settings').then(value=>{if(active){defaultInstallPath=String(value?.defaultInstallPath||'');configuredInstallPath=String(value?.installPath||'');autoAddNewGamesEnabled=value?.autoAddNewGames===true;if(autoAddNewGamesEnabled)scheduleAutoAdd(0);setPath(savedInstallPath());setLegendaryExe(String(value?.legendaryPath||''));setConnected(value?.connected===true);setAutoAdd(autoAddNewGamesEnabled);setMessage(value?.connected?'Epic account connected.':'Connect Epic in External accounts first.');}}).catch(error=>{if(active)setMessage(error.message||String(error));});reload().catch(error=>{if(active)setMessage(error.message||String(error));});return()=>{active=false;};},[]);
       async function refresh(){setBusy(true);setMessage('Loading the Epic library and installed games...');try{const data=await reload();setMessage(`${data.length} game(s) found.`);}catch(error){setMessage(error.message||String(error));}finally{setBusy(false);}}
       async function save(){setBusy(true);try{const value=path.trim()||defaultInstallPath,exe=legendaryExe.trim();if(!value||value.length>1024||/[\r\n\0"]/.test(value))throw Error('Invalid install folder.');if(exe.length>1024||/[\r\n\0"]/.test(exe))throw Error('Invalid Legendary executable path.');const result=await rpc('save-settings',{install_path:value,legendary_path:exe});if(result?.error)throw Error(result.error);localStorage.setItem(installPathKey,value);configuredInstallPath=value;setPath(value);setLegendaryExe(result?.legendaryPath||exe);const launch=await rpc('launcher');const apps=window.SteamClient?.Apps;if(!launch?.error)for(const [name,id] of appIds){if(!window.appStore?.GetAppOverviewByAppID?.(id))continue;apps?.SetShortcutLaunchOptions?.(id,'--headless "'+String(launch.executable||'').replace(/\//g,'\\')+'" launch "'+name+'"');}setMessage('Epic Games settings saved.');}catch(error){setMessage(error.message||String(error));}finally{setBusy(false);}}
+      async function toggleAutoAdd(value){setAutoAdd(value);try{const enabled=await saveAutoAddPreference(value);setAutoAdd(enabled);setMessage(enabled?'Auto-add new games is enabled. New games are checked every five minutes.':'Auto-add new games is disabled.');}catch(error){setAutoAdd(!value);setMessage(error.message||String(error));}}
       async function confirmRemoveAll(){setBusy(true);try{const count=await removeAll();setConfirmRemove(false);setMessage(`${count||0} Epic shortcut(s) removed. Installed game files were not changed.`);}catch(error){setMessage(error.message||String(error));}finally{setBusy(false);}}
       return h('div',{style:window.PhalkNonSteamLibrary?.formStyles?.page},
         ui.section?.('Epic Library',ui.status?.('Use Steam native library buttons to install, play, and uninstall. Legendary runs in the background without opening a terminal window.'),
           ui.button?.(busy?'Please wait...':'Refresh library',{disabled:busy||!connected,onClick:refresh}),
           ui.button?.('Add all',{primary:true,disabled:busy||!connected,onClick:async()=>{setBusy(true);try{const n=await addAll();setMessage(`${n} game(s) added to the Epic Games collection.`);}catch(error){setMessage(error.message||String(error));}finally{setBusy(false);}}}),
           ui.button?.('Remove all',{disabled:busy,onClick:()=>setConfirmRemove(true)}),
+          ui.toggle?.('Auto-add new games',autoAdd,toggleAutoAdd,{disabled:busy||!connected}),
           confirmRemove?h('div',{style:{display:'flex',alignItems:'center',gap:'10px',flexWrap:'wrap'}},ui.status?.('Remove Epic shortcuts from Steam? Installed files will remain on disk.'),ui.button?.('Confirm removal',{primary:true,disabled:busy,onClick:confirmRemoveAll}),ui.button?.('Cancel',{disabled:busy,onClick:()=>setConfirmRemove(false)})):null,
           lastJob?.state==='running'?ui.button?.('Cancel operation',{onClick:()=>cancelJob().catch(reportError)}):null,
           ui.status?.(message,{role:'status','aria-live':'polite'})),
@@ -3922,9 +3974,10 @@ musicModule.default();
     ensureSettingsSection();
     patchInstallActions();
     watchContextMenus();
+    loadAutoAddPreference();
     if(appIds.size){refreshSteam();loadInstalledState();}
   }
-  window.PhalkEpicGames={refresh:reload,addAll,removeAll,installState,settingsSection:()=>{ensureSettingsSection();return settingsSection?.()||null;},onDismount(){stopped=true;clearTimeout(statusTimer);clearTimeout(menuTimer);clearTimeout(settingsTimer);clearTimeout(startTimer);for(const [menu,record] of menuPatches)restoreMenu(menu,record);menuPatches.clear();settingsSection=undefined;for(const undo of patchUndo.reverse())try{undo?.();}catch{};}};
+  window.PhalkEpicGames={refresh:reload,addAll,removeAll,installState,settingsSection:()=>{ensureSettingsSection();return settingsSection?.()||null;},onDismount(){stopped=true;clearTimeout(statusTimer);clearTimeout(menuTimer);clearTimeout(settingsTimer);clearTimeout(startTimer);clearTimeout(autoAddLoadTimer);clearTimeout(autoAddTimer);for(const [menu,record] of menuPatches)restoreMenu(menu,record);menuPatches.clear();settingsSection=undefined;for(const undo of patchUndo.reverse())try{undo?.();}catch{};}};
   const core=window.PhalkNonSteamLibrary;
   if(core&&typeof core.onDismount==='function'&&!core.__phalkEpicGamesLifecycle){
     const original=core.onDismount;function wrapped(){window.PhalkEpicGames?.onDismount?.();return original.apply(this,arguments);}
