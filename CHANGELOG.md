@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3
+- Automatically fills missing artwork when a non-Steam shortcut is focused in Desktop or Big Picture mode.
+- Uses Steam artwork first, then IGDB for available covers, backgrounds, logos and wide covers.
+- Checks each field against Steam and the account's grid files before writing to preserve existing custom artwork.
+- Restores default positioning for custom shortcut logos without a saved position, including PNG logos.
+- Fits narrower IGDB screenshots into wide backgrounds with blurred sides.
+
 ## 0.1.2
 - Imported Epic and GOG playtime when a shortcut is focused and updated Steam's library details immediately.
 - Imported a newer last-played date from GOG sessions when the service provides it, without replacing a newer local Steam value.

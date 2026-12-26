@@ -116,7 +116,35 @@ const PluginEntryPointMain = () => ({default: function start() {
       if (owner[key]===nativeShortcutMethod) Object.defineProperty(owner,key,descriptor);
     });
   }
+  function customArtworkMask(overview) {
+    // Steam stores JPG slots in bits 0–3 and PNG slots in bits 4–7.
+    const flags = Number(overview?.custom_images_found);
+    return (flags | (flags >>> 4)) & 15;
+  }
+
+  let restoreShortcutLogo;
+  function installShortcutLogoPosition() {
+    const store = window.appDetailsStore;
+    const original = store?.GetLogoImages;
+    if (typeof original !== 'function' || restoreShortcutLogo) return;
+    function getLogoImages(overview, ...args) {
+      const images = original.call(this, overview, ...args);
+      // Steam uses undefined for default positioning and null to hide the logo.
+      // Our shortcut classification bypasses its conversion from null to undefined.
+      if (isShortcutApp(overview) && images?.logoPosition === null &&
+          images.rgLogoImages?.length && (customArtworkMask(overview) & 4)) {
+        return {...images, logoPosition: undefined};
+      }
+      return images;
+    }
+    store.GetLogoImages = getLogoImages;
+    restoreShortcutLogo = () => {
+      if (store.GetLogoImages === getLogoImages) store.GetLogoImages = original;
+      restoreShortcutLogo = undefined;
+    };
+  }
   function restoreShortcutClassification() {
+    restoreShortcutLogo?.();
     for (const undo of shortcutClassificationPatches.values()) undo();
     shortcutClassificationPatches.clear();
     for (const methods of shortcutNativeMethods.values()) for (const undo of methods.values()) undo();
@@ -142,6 +170,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     });
   }
   function classifyLibraryShortcuts(apps) {
+    installShortcutLogoPosition();
     preserveShortcutMethod(window.appStore,'GetIconURLForApp',(_self,args)=>args[0]);
     if (!apps?.values) return;
     for (const app of apps.values()) {
@@ -534,8 +563,172 @@ const PluginEntryPointMain = () => ({default: function start() {
     }catch(e){console.warn('[PhalkLocalAchievements] automatic link',e);}
     finally{if(claimed!==undefined)autoInflight.delete(claimed);if(!stopped){clearTimeout(autoLinkTimer);autoLinkTimer=setTimeout(autoLinkViewed,2000);}}
   }
+  const artworkRetry = new Map();
+  let artworkFocus, artworkSince, artworkBusy = false;
+
+  async function fillArtwork(id, app, native) {
+    const accountId = () => String(window.appStore?.m_cm?.steamid?.GetAccountID?.() ||
+      window.friendStore?.currentUserSteamID?.GetAccountID?.() || '');
+    const account = accountId();
+    if (!account) return;
+    const current = () => !stopped && artworkFocus === id && artworkTarget() === id && accountId() === account;
+    const readMask = async () => {
+      const state = await rpc('ShortcutArtworkMask', {payload: JSON.stringify({account, appid: String(id)})});
+      if (!Number.isInteger(state?.mask)) throw Error('Steam grid unavailable');
+      return state.mask;
+    };
+    let occupied = await readMask();
+    const missing = slot => {
+      const overview = window.appStore?.m_mapApps?.get(id) || window.appStore?.m_mapApps?.get(id|0);
+      return overview && !((occupied | customArtworkMask(overview)) & (1 << slot));
+    };
+    let searched = false, igdb;
+    for (const slot of [0, 1, 2, 3]) {
+      if (!current()) return;
+      if (!missing(slot)) continue;
+      try {
+        let image;
+        if (!native && !searched) {
+          searched = true;
+          const result = await rpc('SearchSteamGames', {term: app.display_name});
+          const matches = itemsOf(result).filter(item => matchName(item.name) === matchName(app.display_name));
+          if (matches.length === 1) native = Number(matches[0].appid);
+        }
+        if (native) {
+          image = await artworkResult('GetSteamArtwork', {payload: JSON.stringify({appid: native, slot})});
+        }
+        if (!image?.data && current() && missing(slot)) {
+          if (!igdb) igdb = artworkIgdbGame(id, app.display_name);
+          const game = await igdb;
+          let candidates;
+          if (slot === 2) {
+            const result = game?.id && await rpc('GetIgdbLogos', {game_id: String(game.id)});
+            candidates = Array.isArray(result?.logos) ? result.logos : Object.values(result?.logos || {});
+          } else {
+            candidates = slot === 0 ? [game?.cover] : (game?.media || [])
+            .filter(item => item.kind === 'artwork' || item.kind === 'screenshot')
+            .sort((a, b) => Number(b.kind === 'artwork') - Number(a.kind === 'artwork'))
+              .map(item => item.image);
+          }
+          if (!candidates.some(Boolean)) log('IGDB artwork unavailable', id, slot);
+          for (const name of candidates.slice(0, 4)) {
+            if (!current() || !missing(slot)) return;
+            if (!name || !/^[a-z0-9_-]+$/i.test(name)) continue;
+            image = await prepareIgdbArtwork(name, slot);
+            if (image) break;
+          }
+        }
+        if (image?.data?.length > 1365 && current() && missing(slot)) {
+          occupied |= await readMask();
+          if (!current() || !missing(slot)) continue;
+          await SteamClient.Apps.SetCustomArtworkForApp(Number(app.appid), image.data, image.format, slot);
+          occupied |= 1 << slot;
+          await rpc('ReportArtwork', {message: id + ' slot ' + slot + ' submitted'});
+        }
+      } catch (error) {
+        log('Steam artwork', error);
+        await rpc('ReportArtwork', {message: id + ' slot ' + slot + ' ' + String(error)});
+      }
+    }
+  }
+
+  async function artworkIgdbGame(id, name) {
+    const link = linked(id);
+    let game;
+    if (link?.igdb_id) {
+      game = await rpc('GetIgdbMedia', {game_id: String(link.igdb_id)});
+    } else {
+      const result = await searchIgdb(name);
+      const matches = matchIgdb(result, name).sort(rankIgdbPopularity);
+      game = matches[0];
+    }
+    if (game?.error) log('IGDB artwork', game.error);
+    return {id: link?.igdb_id || game?.id, cover: game?.cover, media: game?.media?.length ? game.media : link?.media};
+  }
+
+  async function artworkResult(method, args) {
+    const job = await rpc(method, args);
+    if (!job?.token) return;
+    let result;
+    do {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      result = await rpc('PollSteamArtwork', {token: job.token});
+    } while (result?.pending);
+    return result;
+  }
+
+  async function prepareIgdbArtwork(name, slot) {
+    const image = await artworkResult('GetIgdbArtwork', {image: name});
+    if (!image?.data) return;
+    const [width, height] = slot === 0 ? [600, 900] : slot === 1 ? [3840, 1240] : [920, 430];
+    const response = await fetch('data:image/' + image.format + ';base64,' + image.data);
+    const bitmap = await createImageBitmap(await response.blob());
+    try {
+      if (slot === 2) {
+        if (image.format !== 'png') return;
+        const scale = Math.min(1, 1280 / bitmap.width, 720 / bitmap.height);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        return {format: 'png', data: canvas.toDataURL('image/png').split(',')[1]};
+      }
+      const ratio = bitmap.width / bitmap.height;
+      if (bitmap.width < width / (slot === 1 ? 5 : 3)) return;
+      if (slot === 0 ? ratio >= 1 : ratio < 1.2) return;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      const scale = Math.max(width / bitmap.width, height / bitmap.height);
+      if (slot === 1 && ratio < 2) {
+        // Keep the entire screenshot visible on an ultrawide header.
+        ctx.filter = 'blur(48px) brightness(65%)';
+        ctx.drawImage(bitmap, -100, -100, width + 200, height + 200);
+        ctx.filter = 'none';
+        const fittedWidth = height * ratio;
+        ctx.drawImage(bitmap, (width - fittedWidth) / 2, 0, fittedWidth, height);
+      } else {
+        ctx.drawImage(bitmap, (width - bitmap.width * scale) / 2,
+          (height - bitmap.height * scale) / 2, bitmap.width * scale, bitmap.height * scale);
+      }
+      return {format: 'jpg', data: canvas.toDataURL('image/jpeg', 0.93).split(',')[1]};
+    } finally { bitmap.close(); }
+  }
+
+  function artworkTarget() {
+    const selected = viewedApp();
+    if (window.SteamUIStore?.MainInstanceUIMode === 4) return selected;
+    const surface = window.SteamUIStore?.MainWindow?.BrowserWindow || window;
+    const element = surface.document?.activeElement?.closest?.('[data-appid],[data-app-id],a[href*="/app/"]');
+    const value = element?.dataset?.appid || element?.dataset?.appId ||
+      element?.getAttribute('href')?.match(/\/app\/(\d+)/)?.[1];
+    return (Number(value) >>> 0) || selected;
+  }
+
+  function watchArtwork(id) {
+    if (id !== artworkFocus) {
+      artworkFocus = id;
+      artworkSince = Date.now();
+    }
+    if (!id || id < 0x80000000 || artworkBusy || Date.now() - artworkSince < 450 ||
+        !window.SteamClient?.Apps?.SetCustomArtworkForApp) return;
+    const apps = window.appStore?.m_mapApps;
+    const app = apps?.get(id) || apps?.get(id|0);
+    if (!app?.display_name || customArtworkMask(app) === 15) return;
+    const native = Number(linked(id)?.steam_appid);
+    const key = id + ':' + (native || matchName(app.display_name));
+    if (Date.now() < (artworkRetry.get(key) || 0)) return;
+    artworkRetry.set(key, Date.now() + 300000);
+    artworkBusy = true;
+    fillArtwork(id, app, native).catch(error => log('Steam artwork', error))
+      .finally(() => { artworkBusy = false; });
+  }
+
   function watchSelectedShortcut(){
     if(stopped)return;clearTimeout(panelTimer);
+    installShortcutLogoPosition();
+    try { watchArtwork(artworkTarget()); } catch (error) { log("Artwork focus", error); }
     try{installActivityLinks();installFriendsGameplayInfo();watchControllerPanelDetails();const id=viewedApp(),changed=lastSelection!==id;watchExternalPlaytimeFocus(id);if(changed)lastSelection=id;syncSelectedController(id);syncControllerPanel(id);if(changed){if(id>0)prepareSelected(id,true);if(id>=0x80000000){const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed(true);}}}
     catch(e){log('Selected shortcut',e);}finally{if(!stopped)panelTimer=setTimeout(watchSelectedShortcut,100);}
   }
@@ -3029,7 +3222,8 @@ const PluginEntryPointMain = () => ({default: function start() {
   nativeTimer=setTimeout(updateNative,0); scanTimer=setTimeout(scan,0);
   runningTimer=setTimeout(scanRunning,0);
   playTimer=setTimeout(refreshPlaytime,0);
-  loadLinks().then(()=>{if(!stopped){linksReady=true;syncSelectedController(viewedApp());scheduleControllerSync();publishLibraryData();watchSelectedShortcut();refreshViewedMetadata();autoLinkViewed(true);}}).catch(e=>console.warn('[PhalkLocalAchievements] links',e));
+  panelTimer=setTimeout(watchSelectedShortcut,0);
+  loadLinks().then(()=>{if(!stopped){linksReady=true;syncSelectedController(viewedApp());scheduleControllerSync();publishLibraryData();refreshViewedMetadata();autoLinkViewed(true);}}).catch(e=>console.warn('[PhalkLocalAchievements] links',e));
   linkTimer=setTimeout(refreshViewedMetadata,0);
   propertyTimer=setTimeout(watchGameProperties,0);
   startGameMusic();

@@ -439,7 +439,7 @@ local function igdb_request(endpoint,query,ttl,emptyTtl)
   end
   return data
 end
-local media_fields='screenshots.image_id,screenshots.width,screenshots.height,artworks.image_id,artworks.width,artworks.height,videos.video_id,videos.name'
+local media_fields='cover.image_id,screenshots.image_id,screenshots.width,screenshots.height,artworks.image_id,artworks.width,artworks.height,videos.video_id,videos.name'
 local function game_media(game)
   local media={}
   for _,kind in ipairs({'screenshots','artworks'}) do
@@ -456,6 +456,21 @@ local function game_media(game)
   end
   return media
 end
+function M.logos(game_id)
+  local game = tonumber(game_id)
+  if not game or game < 1 or game > 2147483647 or game % 1 ~= 0 then return {} end
+  local query = 'fields image_id; where game = '..game..' & alpha_channel = true & animated = false; sort width desc; limit 4;'
+  local data, err = igdb_request('logos', query, 7*86400, 86400)
+  if not data then return {error=err or 'Could not retrieve IGDB logos.'} end
+  local logos = {}
+  for _, logo in ipairs(data) do
+    if type(logo.image_id)=='string' and logo.image_id:match('^[%w_%-]+$') then
+      logos[#logos+1] = logo.image_id
+    end
+  end
+  return {logos=logos}
+end
+
 function M.media(game_id)
   local game=tonumber(game_id)
   if not game or game<1 or game~=math.floor(game) or game>2147483647 then return {error='Invalid IGDB game ID.'} end
@@ -464,7 +479,7 @@ function M.media(game_id)
   if not data then return {error=err or 'Could not retrieve IGDB media.'} end
   local match=data[1]
   if not match or tonumber(match.id)~=game then return {media={}} end
-  return {media=game_media(match),url=match.url}
+  return {media=game_media(match),url=match.url,cover=match.cover and match.cover.image_id}
 end
 function M.steam_appid(game_id)
   local game=tonumber(game_id)
@@ -499,7 +514,7 @@ function M.search(term)
     end
     local media=game_media(game)
     local date=tonumber(game.first_release_date)
-    items[#items+1]={id=game.id,media=media,name=game.name,follows=tonumber(game.follows) or 0,total_rating_count=tonumber(game.total_rating_count) or 0,hypes=tonumber(game.hypes) or 0,description=type(game.summary)=='string' and game.summary:sub(1,3000) or '',developers=table.concat(dev,', '),publishers=table.concat(pub,', '),release_date=date and date>0 and os.date('!%Y-%m-%d',date) or ''}
+    items[#items+1]={id=game.id,media=media,cover=game.cover and game.cover.image_id,name=game.name,follows=tonumber(game.follows) or 0,total_rating_count=tonumber(game.total_rating_count) or 0,hypes=tonumber(game.hypes) or 0,description=type(game.summary)=='string' and game.summary:sub(1,3000) or '',developers=table.concat(dev,', '),publishers=table.concat(pub,', '),release_date=date and date>0 and os.date('!%Y-%m-%d',date) or ''}
   end end
   local result={items=items};cache[key]={result=result,expires=os.time()+3600};return result
 end
@@ -578,6 +593,107 @@ local function log(message)
 end
 
 function GetSteamLinks() return json.encode(require('links').library()) end
+
+local artworkFiles = {
+  [0] = 'library_600x900.jpg',
+  [1] = 'library_hero.jpg',
+  [2] = 'logo.png',
+  [3] = 'header.jpg'
+}
+
+local artworkJobs = {}
+local artworkSequence = 0
+
+local function startArtworkJob(executable, args, file)
+  local config = require('phalk_config')
+  config.ensure()
+  artworkSequence = artworkSequence + 1
+  local token = tostring(os.time()) .. '-' .. artworkSequence
+  local path = config.path('artwork-' .. token .. '.tmp')
+  local output = path..'.log'
+  args[#args+1] = '--output'
+  args[#args+1] = path
+  local handle, err = require('bgm_process').spawn(executable, args, output)
+  if not handle then
+    os.remove(output)
+    log('Artwork process: '..tostring(err))
+    return '{}'
+  end
+  artworkJobs[token] = {handle=handle,path=path,file=file}
+  return json.encode({token=token})
+end
+
+local function downloadArtwork(url, file)
+  local curl = fs.join(os.getenv('SystemRoot') or 'C:\\Windows','System32','curl.exe')
+  return startArtworkJob(curl, {
+    '-q','--fail','--silent','--max-time','15','--max-filesize','10485760',url
+  }, file)
+end
+
+function GetIgdbArtwork(image)
+  if type(image) ~= 'string' or not image:match('^[%w_%-]+$') then return '{}' end
+  return downloadArtwork('https://images.igdb.com/igdb/image/upload/t_original/'..image..'.jpg', 'igdb')
+end
+
+function GetSteamArtwork(payload)
+  local request = json.decode(payload)
+  local id, file = tonumber(request.appid), artworkFiles[tonumber(request.slot)]
+  if not file or not id or id < 1 or id >= 2147483648 or id % 1 ~= 0 then return '{}' end
+  local url = 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/' .. id .. '/' .. file
+  return downloadArtwork(url, file)
+end
+
+function PollSteamArtwork(token)
+  local job = artworkJobs[token]
+  if not job then return '{}' end
+  local success, code = require('bgm_process').poll(job.handle)
+  if success == nil then return '{"pending":true}' end
+  artworkJobs[token] = nil
+  local input = success and io.open(job.path,'rb')
+  local image = input and input:read(10485761)
+  if input then input:close() end
+  os.remove(job.path)
+  os.remove(job.path..'.log')
+  if not image or #image < 1024 or #image > 10485760 then
+    log('Artwork failed: '..job.file..' curl='..tostring(code))
+    return '{}'
+  end
+  local format = image:sub(1,8)=='\137PNG\r\n\26\n' and 'png' or 'jpg'
+  local signature = format == 'png' and '\137PNG\r\n\26\n' or '\255\216\255'
+  if image:sub(1,#signature) ~= signature then return '{}' end
+  log('Artwork downloaded: '..job.file..' ('..#image..' bytes)')
+  return json.encode({format=format, data=utils.base64_encode(image)})
+end
+
+function ShortcutArtworkMask(payload)
+  local request = json.decode(payload)
+  local account, id = tostring(request.account), tostring(request.appid)
+  if not account:match('^%d+$') or not id:match('^%d+$') then return '{}' end
+  local grid = fs.join(millennium.steam_path(), 'userdata', account, 'config', 'grid')
+  local mask = 0
+  if fs.is_directory(grid) then
+    local entries = fs.list(grid)
+    if type(entries) ~= 'table' then return '{}' end
+    local names = {}
+    for _, entry in ipairs(entries) do
+      if type(entry.name)=='string' then names[entry.name:lower()] = true end
+    end
+    for index, suffix in ipairs({'p','_hero','_logo',''}) do
+      local base = id..suffix
+      if names[base..'.jpg'] or names[base..'.png'] or names[base..'.jpeg'] or
+         names[base..'.webp'] or names[base..'.gif'] or names[base..'.avif'] then
+        mask = mask + 2^(index-1)
+      end
+    end
+  end
+  return json.encode({mask=mask})
+end
+
+function ReportArtwork(message)
+  log('Artwork: '..tostring(message):sub(1,500))
+  return '{}'
+end
+
 function SetSteamLink(payload)
   if type(payload)~='string' or not payload:match('^%s*{') then return '{}' end
   local ok,data=pcall(json.decode,payload);if not ok or type(data)~='table' then return '{}' end
@@ -627,6 +743,7 @@ function SearchSteamGames(term) return json.encode(require('links').search(term)
 function SteamGameDetails(appid) return json.encode(require('links').details(appid)) end
 function SearchIgdbGames(term) local result=require('igdb').search(term);if result.error then log('IGDB: '..result.error) end;return json.encode(result) end
 function GetIgdbSteamAppId(game_id) return json.encode(require('igdb').steam_appid(game_id)) end
+function GetIgdbLogos(game_id) return json.encode(require('igdb').logos(game_id)) end
 function GetIgdbMedia(game_id) return json.encode(require('igdb').media(game_id)) end
 function GetIgdbEvents(game_id) local result=require('igdb').events(game_id);if result.error then log('IGDB events: '..result.error) end;return json.encode(result) end
 function GetIgdbHighlights(game_id) local result=require('igdb').highlights(game_id);if result.error then log('IGDB highlights: '..result.error) end;return json.encode(result) end
@@ -746,7 +863,35 @@ const PluginEntryPointMain = () => ({default: function start() {
       if (owner[key]===nativeShortcutMethod) Object.defineProperty(owner,key,descriptor);
     });
   }
+  function customArtworkMask(overview) {
+    // Steam stores JPG slots in bits 0–3 and PNG slots in bits 4–7.
+    const flags = Number(overview?.custom_images_found);
+    return (flags | (flags >>> 4)) & 15;
+  }
+
+  let restoreShortcutLogo;
+  function installShortcutLogoPosition() {
+    const store = window.appDetailsStore;
+    const original = store?.GetLogoImages;
+    if (typeof original !== 'function' || restoreShortcutLogo) return;
+    function getLogoImages(overview, ...args) {
+      const images = original.call(this, overview, ...args);
+      // Steam uses undefined for default positioning and null to hide the logo.
+      // Our shortcut classification bypasses its conversion from null to undefined.
+      if (isShortcutApp(overview) && images?.logoPosition === null &&
+          images.rgLogoImages?.length && (customArtworkMask(overview) & 4)) {
+        return {...images, logoPosition: undefined};
+      }
+      return images;
+    }
+    store.GetLogoImages = getLogoImages;
+    restoreShortcutLogo = () => {
+      if (store.GetLogoImages === getLogoImages) store.GetLogoImages = original;
+      restoreShortcutLogo = undefined;
+    };
+  }
   function restoreShortcutClassification() {
+    restoreShortcutLogo?.();
     for (const undo of shortcutClassificationPatches.values()) undo();
     shortcutClassificationPatches.clear();
     for (const methods of shortcutNativeMethods.values()) for (const undo of methods.values()) undo();
@@ -772,6 +917,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     });
   }
   function classifyLibraryShortcuts(apps) {
+    installShortcutLogoPosition();
     preserveShortcutMethod(window.appStore,'GetIconURLForApp',(_self,args)=>args[0]);
     if (!apps?.values) return;
     for (const app of apps.values()) {
@@ -923,8 +1069,172 @@ const PluginEntryPointMain = () => ({default: function start() {
     }catch(e){console.warn('[PhalkLocalAchievements] automatic link',e);}
     finally{if(claimed!==undefined)autoInflight.delete(claimed);if(!stopped){clearTimeout(autoLinkTimer);autoLinkTimer=setTimeout(autoLinkViewed,2000);}}
   }
+  const artworkRetry = new Map();
+  let artworkFocus, artworkSince, artworkBusy = false;
+
+  async function fillArtwork(id, app, native) {
+    const accountId = () => String(window.appStore?.m_cm?.steamid?.GetAccountID?.() ||
+      window.friendStore?.currentUserSteamID?.GetAccountID?.() || '');
+    const account = accountId();
+    if (!account) return;
+    const current = () => !stopped && artworkFocus === id && artworkTarget() === id && accountId() === account;
+    const readMask = async () => {
+      const state = await rpc('ShortcutArtworkMask', {payload: JSON.stringify({account, appid: String(id)})});
+      if (!Number.isInteger(state?.mask)) throw Error('Steam grid unavailable');
+      return state.mask;
+    };
+    let occupied = await readMask();
+    const missing = slot => {
+      const overview = window.appStore?.m_mapApps?.get(id) || window.appStore?.m_mapApps?.get(id|0);
+      return overview && !((occupied | customArtworkMask(overview)) & (1 << slot));
+    };
+    let searched = false, igdb;
+    for (const slot of [0, 1, 2, 3]) {
+      if (!current()) return;
+      if (!missing(slot)) continue;
+      try {
+        let image;
+        if (!native && !searched) {
+          searched = true;
+          const result = await rpc('SearchSteamGames', {term: app.display_name});
+          const matches = itemsOf(result).filter(item => matchName(item.name) === matchName(app.display_name));
+          if (matches.length === 1) native = Number(matches[0].appid);
+        }
+        if (native) {
+          image = await artworkResult('GetSteamArtwork', {payload: JSON.stringify({appid: native, slot})});
+        }
+        if (!image?.data && current() && missing(slot)) {
+          if (!igdb) igdb = artworkIgdbGame(id, app.display_name);
+          const game = await igdb;
+          let candidates;
+          if (slot === 2) {
+            const result = game?.id && await rpc('GetIgdbLogos', {game_id: String(game.id)});
+            candidates = Array.isArray(result?.logos) ? result.logos : Object.values(result?.logos || {});
+          } else {
+            candidates = slot === 0 ? [game?.cover] : (game?.media || [])
+            .filter(item => item.kind === 'artwork' || item.kind === 'screenshot')
+            .sort((a, b) => Number(b.kind === 'artwork') - Number(a.kind === 'artwork'))
+              .map(item => item.image);
+          }
+          if (!candidates.some(Boolean)) log('IGDB artwork unavailable', id, slot);
+          for (const name of candidates.slice(0, 4)) {
+            if (!current() || !missing(slot)) return;
+            if (!name || !/^[a-z0-9_-]+$/i.test(name)) continue;
+            image = await prepareIgdbArtwork(name, slot);
+            if (image) break;
+          }
+        }
+        if (image?.data?.length > 1365 && current() && missing(slot)) {
+          occupied |= await readMask();
+          if (!current() || !missing(slot)) continue;
+          await SteamClient.Apps.SetCustomArtworkForApp(Number(app.appid), image.data, image.format, slot);
+          occupied |= 1 << slot;
+          await rpc('ReportArtwork', {message: id + ' slot ' + slot + ' submitted'});
+        }
+      } catch (error) {
+        log('Steam artwork', error);
+        await rpc('ReportArtwork', {message: id + ' slot ' + slot + ' ' + String(error)});
+      }
+    }
+  }
+
+  async function artworkIgdbGame(id, name) {
+    const link = linked(id);
+    let game;
+    if (link?.igdb_id) {
+      game = await rpc('GetIgdbMedia', {game_id: String(link.igdb_id)});
+    } else {
+      const result = await searchIgdb(name);
+      const matches = matchIgdb(result, name).sort(rankIgdbPopularity);
+      game = matches[0];
+    }
+    if (game?.error) log('IGDB artwork', game.error);
+    return {id: link?.igdb_id || game?.id, cover: game?.cover, media: game?.media?.length ? game.media : link?.media};
+  }
+
+  async function artworkResult(method, args) {
+    const job = await rpc(method, args);
+    if (!job?.token) return;
+    let result;
+    do {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      result = await rpc('PollSteamArtwork', {token: job.token});
+    } while (result?.pending);
+    return result;
+  }
+
+  async function prepareIgdbArtwork(name, slot) {
+    const image = await artworkResult('GetIgdbArtwork', {image: name});
+    if (!image?.data) return;
+    const [width, height] = slot === 0 ? [600, 900] : slot === 1 ? [3840, 1240] : [920, 430];
+    const response = await fetch('data:image/' + image.format + ';base64,' + image.data);
+    const bitmap = await createImageBitmap(await response.blob());
+    try {
+      if (slot === 2) {
+        if (image.format !== 'png') return;
+        const scale = Math.min(1, 1280 / bitmap.width, 720 / bitmap.height);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        return {format: 'png', data: canvas.toDataURL('image/png').split(',')[1]};
+      }
+      const ratio = bitmap.width / bitmap.height;
+      if (bitmap.width < width / (slot === 1 ? 5 : 3)) return;
+      if (slot === 0 ? ratio >= 1 : ratio < 1.2) return;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      const scale = Math.max(width / bitmap.width, height / bitmap.height);
+      if (slot === 1 && ratio < 2) {
+        // Keep the entire screenshot visible on an ultrawide header.
+        ctx.filter = 'blur(48px) brightness(65%)';
+        ctx.drawImage(bitmap, -100, -100, width + 200, height + 200);
+        ctx.filter = 'none';
+        const fittedWidth = height * ratio;
+        ctx.drawImage(bitmap, (width - fittedWidth) / 2, 0, fittedWidth, height);
+      } else {
+        ctx.drawImage(bitmap, (width - bitmap.width * scale) / 2,
+          (height - bitmap.height * scale) / 2, bitmap.width * scale, bitmap.height * scale);
+      }
+      return {format: 'jpg', data: canvas.toDataURL('image/jpeg', 0.93).split(',')[1]};
+    } finally { bitmap.close(); }
+  }
+
+  function artworkTarget() {
+    const selected = viewedApp();
+    if (window.SteamUIStore?.MainInstanceUIMode === 4) return selected;
+    const surface = window.SteamUIStore?.MainWindow?.BrowserWindow || window;
+    const element = surface.document?.activeElement?.closest?.('[data-appid],[data-app-id],a[href*="/app/"]');
+    const value = element?.dataset?.appid || element?.dataset?.appId ||
+      element?.getAttribute('href')?.match(/\/app\/(\d+)/)?.[1];
+    return (Number(value) >>> 0) || selected;
+  }
+
+  function watchArtwork(id) {
+    if (id !== artworkFocus) {
+      artworkFocus = id;
+      artworkSince = Date.now();
+    }
+    if (!id || id < 0x80000000 || artworkBusy || Date.now() - artworkSince < 450 ||
+        !window.SteamClient?.Apps?.SetCustomArtworkForApp) return;
+    const apps = window.appStore?.m_mapApps;
+    const app = apps?.get(id) || apps?.get(id|0);
+    if (!app?.display_name || customArtworkMask(app) === 15) return;
+    const native = Number(linked(id)?.steam_appid);
+    const key = id + ':' + (native || matchName(app.display_name));
+    if (Date.now() < (artworkRetry.get(key) || 0)) return;
+    artworkRetry.set(key, Date.now() + 300000);
+    artworkBusy = true;
+    fillArtwork(id, app, native).catch(error => log('Steam artwork', error))
+      .finally(() => { artworkBusy = false; });
+  }
+
   function watchSelectedShortcut(){
     if(stopped)return;clearTimeout(panelTimer);
+    installShortcutLogoPosition();
+    try { watchArtwork(artworkTarget()); } catch (error) { log("Artwork focus", error); }
     try{installActivityLinks();installFriendsGameplayInfo();watchControllerPanelDetails();const id=viewedApp(),changed=lastSelection!==id;watchExternalPlaytimeFocus(id);if(changed)lastSelection=id;syncSelectedController(id);syncControllerPanel(id);if(changed){if(id>0)prepareSelected(id,true);if(id>=0x80000000){const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed(true);}}}
     catch(e){log('Selected shortcut',e);}finally{if(!stopped)panelTimer=setTimeout(watchSelectedShortcut,100);}
   }
@@ -2469,7 +2779,8 @@ const PluginEntryPointMain = () => ({default: function start() {
   nativeTimer=setTimeout(updateNative,0); scanTimer=setTimeout(scan,0);
   runningTimer=setTimeout(scanRunning,0);
   playTimer=setTimeout(refreshPlaytime,0);
-  loadLinks().then(()=>{if(!stopped){linksReady=true;syncSelectedController(viewedApp());scheduleControllerSync();publishLibraryData();watchSelectedShortcut();refreshViewedMetadata();autoLinkViewed(true);}}).catch(e=>console.warn('[PhalkLocalAchievements] links',e));
+  panelTimer=setTimeout(watchSelectedShortcut,0);
+  loadLinks().then(()=>{if(!stopped){linksReady=true;syncSelectedController(viewedApp());scheduleControllerSync();publishLibraryData();refreshViewedMetadata();autoLinkViewed(true);}}).catch(e=>console.warn('[PhalkLocalAchievements] links',e));
   linkTimer=setTimeout(refreshViewedMetadata,0);
   propertyTimer=setTimeout(watchGameProperties,0);
   startGameMusic();
