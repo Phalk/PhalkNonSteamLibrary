@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+- Imported Epic and GOG playtime when a shortcut is focused and updated Steam's library details immediately.
+- Imported a newer last-played date from GOG sessions when the service provides it, without replacing a newer local Steam value.
+
 ## 0.1.1
 - Added an opt-in Epic auto-add setting that runs the same library synchronization as Add all on plugin startup and every five minutes.
 - Preserved custom Steam shortcut icons during Epic library synchronization, while applying the Epic icon to new shortcuts and shortcuts using the default icon.
