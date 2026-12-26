@@ -5,12 +5,11 @@ Phalk Non-Steam Library is a **Millennium plugin** that adds achievement, playti
 Steam renders the library and activity views using the data the plugin provides. The plugin also adds settings and game-properties pages, plus a small submenu in the game's context menu. **It does not inject custom CSS into Steam.**
 
 - **Achievements and playtime:** View progress from local files, GOG, Epic Games, and RetroAchievements. Steam notifications are available for new local, GOG, Epic, and RetroAchievements unlocks while their shortcut game is running.
+- **Epic Games Library Management:** Install, uninstall and manage your Epic Games library straight from Steam.
 - **Game details and links:** Link a shortcut to its Steam counterpart or import details and media from IGDB. Edit the link and game details in the game's properties. Per-game options can disable automatic linking and music playback.
 - **Community content:** Browse community posts for Steam-linked games, or view IGDB screenshots, artwork, and trailers for games without a Steam link.
 - **Game music:** Play saved music while browsing a game in Big Picture, with optional desktop playback in settings. Preview, replace, redownload, or remove a saved track from the game's properties. The game's context-menu submenu also includes **Redownload Music**.
 - **Windows sign-out:** Choose **Sign out of Windows** from the **Phalk Non-Steam Library** submenu in a game's Big Picture context menu.
-
-For Epic Games and GOG titles, we recommend [Heroic Games Launcher](https://heroicgameslauncher.com/) to install your games and add them to Steam.
 
 <img width="2204" height="1169" alt="image" src="https://github.com/user-attachments/assets/8cf963ab-1bc1-4c78-9156-1e7516d72162" />
 
@@ -22,6 +21,7 @@ For Epic Games and GOG titles, we recommend [Heroic Games Launcher](https://hero
 
 - **GOG achievements:** Connect your GOG account directly in plugin settings. After signing in, paste the full return URL from your browser's address bar. Achievement definitions and unlock dates come from the GOG gameplay API.
 - **Epic achievements:** Connect your Epic account in plugin settings by pasting the full authorization JSON or just its `authorizationCode` value.
+- **Epic Games Library:** Uses the same login as the Epic Achievements and let you install your epic games using Steam through [Legendary](https://github.com/legendary-gl/legendary).
 - **RetroAchievements:** Enter your RetroAchievements username and Web API key in the plugin settings. When local, GOG, and Epic progress is unavailable, the plugin can match the game to your RetroAchievements account and sync earned achievements.
 - **Local achievements:** Reads supported achievement definitions and progress files from the game folder or known locations, including Goldberg, CODEX, RUNE, OnlineFix, EMPRESS, RLD!, CreamAPI, SmartSteamEmu, SKIDROW, TENOKE, 3DMGAME, and DODI. Detection depends on compatible files being present. Some unsupported layouts can be configured manually.
 - **Manual achievements:** If no local, GOG, Epic, or RetroAchievements set is available, opt in from the game's **Manual Achievements** properties page to use a linked Steam game's cached achievement list. Set each achievement as locked or unlocked and choose its unlock time.

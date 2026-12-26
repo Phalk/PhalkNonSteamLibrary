@@ -285,6 +285,7 @@ local frontend = [==========[
     const ui=useSettingsUI();
     return ui.section('RetroAchievements',
       ui.status('Status: '+(configured?'Connected':'Not Connected'),{style:{color:configured?'#65c466':'#e06c75'}}),
+      ui.status('These credentials are used by this plugin to load and update your RetroAchievements progress.'),
       ui.status('Use your RetroAchievements username and Web API key. The key is available in your account API settings.'),
       ui.button('Open RetroAchievements API settings',{onClick:()=>{try{window.open('https://retroachievements.org/settings?tab=applications','_blank','noopener');}catch{setStatus('Could not open RetroAchievements settings.');}}}),
       ui.text('Username',username,setUsername),

@@ -470,7 +470,7 @@ return M
 
 end
 package.preload['tool_installer'] = function()
--- User-initiated installs from fixed upstream HTTPS endpoints.
+-- Background installs from fixed upstream HTTPS endpoints.
 local fs = require('fs')
 local utils = require('utils')
 local json = require('json')
@@ -659,6 +659,27 @@ function M.call(arg)
   return status()
 end
 
+function M.ensureYtDlp()
+  local settingsPath = fs.join(root, 'settings.json')
+  local settings = {}
+  local raw = utils.read_file(settingsPath)
+  if type(raw) == 'string' and raw ~= '' then
+    local ok, value = pcall(json.decode, raw)
+    if ok and type(value) == 'table' then settings = value end
+  end
+  if type(settings.ytDlpPath) == 'string' and settings.ytDlpPath ~= '' and fs.is_file(settings.ytDlpPath) then
+    return {name='yt-dlp', state='done', path=settings.ytDlpPath}
+  end
+  local defaultPath = fs.join(bin, 'yt-dlp.exe')
+  if fs.is_file(defaultPath) then
+    settings.ytDlpPath = defaultPath
+    fs.create_directories(root)
+    utils.write_file(settingsPath, json.encode(settings))
+    return {name='yt-dlp', state='done', path=defaultPath}
+  end
+  return M.call({action='install', name='yt-dlp'})
+end
+
 function M.shutdown()
   if job and job.handle then
     process.terminate(job.handle)
@@ -684,6 +705,7 @@ local function initialize()
   jobs.init(root)
   tools.init(root)
   musicJobs, installer = jobs, tools
+  pcall(tools.ensureYtDlp)
 end
 function MusicRPC(payload)
   if type(payload) ~= "string" or #payload > 8192 then return json.encode({error="Invalid request"}) end
@@ -1048,7 +1070,10 @@ const PluginEntryPointMain = () => ({default: function start() {
   async function canDownload(id) {
     const valid = validId(id);
     if (!valid) return false;
-    if (options.allowUninstalledDownloads === true || Number(valid) >= 2147483648) return true;
+    if (options.allowUninstalledDownloads === true) return true;
+    const epicInstalled = window.PhalkEpicGames?.installState?.(valid);
+    if (epicInstalled !== undefined) return epicInstalled === true;
+    if (Number(valid) >= 2147483648) return true;
     const result = await callBackend('IsSteamGameInstalled', {appid:valid});
     return result === '1' || result === 1 || result === true;
   }
@@ -1288,7 +1313,7 @@ function SettingsPanel() {
     ui.status(message,{role:'status'}),
     h('section',{className:'DialogControlsSection',style:{display:'grid',gap:'12px',minWidth:0}},
       ui.heading('Download tools','h4'),
-      ui.status('yt-dlp searches and downloads music from YouTube. FFmpeg optionally processes the audio.'),
+      ui.status('yt-dlp downloads automatically on first startup. FFmpeg is optional and processes the audio.'),
       toolField('yt-dlp path','yt-dlp',yt,setYt),
       toolField('FFmpeg path (optional)','ffmpeg',ff,setFf),
       ui.status(toolMessage,{role:'status'})));

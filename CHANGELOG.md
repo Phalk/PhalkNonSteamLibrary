@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0
+- Added an optional Epic Games library module powered by Legendary, with Epic account credentials reused from achievement settings.
+- Added Epic game import, install, launch, and uninstall through Steam, plus shortcut cleanup and existing-install import from game context menus.
+- Added Epic game install-state reporting so Steam and GameMusic can distinguish installed games from uninstalled shortcuts.
+- Added a default Epic install folder and a setting for the Legendary executable path.
+- Added automatic background installation of yt-dlp on first startup; FFmpeg remains optional.
+
 ## 0.0.8
 
 - Replaced local GOG database reads with the GOG gameplay API and added independent GOG sign-in in plugin settings.
