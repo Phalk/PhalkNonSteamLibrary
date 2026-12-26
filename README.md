@@ -13,9 +13,14 @@ Steam renders the library and activity views using the data the plugin provides.
 - **Game music:** Play saved music while browsing a game in Big Picture, with optional desktop playback in settings. Preview, replace, redownload, or remove a saved track from the game's properties. The game's context-menu submenu also includes **Redownload Music**.
 - **Windows sign-out:** Choose **Sign out of Windows** from the **Phalk Non-Steam Library** submenu in a game's Big Picture context menu.
 
+`This is a GOG game on Desktop Mode`
 <img width="2204" height="1169" alt="image" src="https://github.com/user-attachments/assets/8cf963ab-1bc1-4c78-9156-1e7516d72162" />
 
+`This is a manually added game on Desktop Mode`
 <img width="2204" height="1218" alt="image" src="https://github.com/user-attachments/assets/63b860c7-1474-4659-81ff-c088af6bc4bd" />
+
+`This is a game from Epic Games Store on Big Picture Mode`
+<img width="2559" height="1439" alt="image" src="https://github.com/user-attachments/assets/672c9341-5ced-479d-b352-7413ba47888a" />
 
 
 
