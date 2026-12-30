@@ -38,8 +38,8 @@ const PluginEntryPointMain = () => ({default: function start() {
   const backgroundRetry=new Map();
   const itemsOf=result=>Array.isArray(result?.items)?result.items:Object.values(result?.items || {});
   function matchIgdb(result,name){
-    const wanted=matchName(name);
-    return itemsOf(result).filter(game=>matchName(game.name)===wanted);
+    const wanted=titleKey(name);
+    return wanted?itemsOf(result).filter(game=>titleKey(game.name)===wanted):[];
   }
   function rankIgdbPopularity(a,b){
     const popularity=game=>Number(game?.popularity)||0;
@@ -996,11 +996,26 @@ const PluginEntryPointMain = () => ({default: function start() {
   function infoFromLink(link,details={}){const o=link.overrides||{},split=x=>String(x||'').split(',').map(s=>s.trim()).filter(Boolean);return {name:o.name||details?.name||link.name||'',description:o.description||String(details?.description||'').replace(/<[^>]*>/g,' '),developers:o.developers?split(o.developers):Array.isArray(details?.developers)?details.developers:split(details?.developers),publishers:o.publishers?split(o.publishers):Array.isArray(details?.publishers)?details.publishers:split(details?.publishers),release_date:o.release_date||details?.release_date||''};}
   function immediateInfo(id){const link=linked(id);if(!link)return;const old=metadata.get(id);if(old)return old;const info=infoFromLink(link);if(!link.steam_appid||info.description){metadata.set(id,info);return info;}}
   const linked=id=>steamLinks[String(Number(id)>>>0)];
-  const autoLinkRetry=new Map();let autoLinkCursor=0;
+  const autoLinkRetry=new Map(),ambiguousLinks=new Map();let autoLinkCursor=0;
+  const ambiguousLinkStatus='Could not link automatically because multiple games have the same name.';
   const matchName=name=>String(name||'').normalize('NFKC').trim().replace(/\s+/g,' ').toLocaleLowerCase();
+  function cleanTitle(name){
+    // Strip ™ before NFKC turns it into the letters TM.
+    return String(name||'').replace(/[®™©℠]/gu,'').normalize('NFKC')
+      .replace(/\(\s*(?:r|tm|c|sm)\s*\)|\bTM\b/gi,'')
+      .replace(/['’‘ʼ`´]/gu,'')
+      .replace(/[\p{P}\p{Z}\s\u2212]+/gu,' ').trim();
+  }
   // Shorter queries only find candidates. Automatic links must match the entire title.
-  function steamTitleKey(name){
-    return matchName(name).replace(/[\u2010-\u2015\u2212]/g,'-');
+  function titleKey(name){
+    return cleanTitle(name).toLowerCase().replace(/ /g,'');
+  }
+  function releaseYear(game){
+    return String(game?.release_date||'').match(/\b\d{4}\b/)?.[0];
+  }
+  function developerNames(game){
+    const value=game?.developers;
+    return Array.isArray(value)?value:String(value||'').split(',');
   }
   function steamSearchTerms(name,includeShorter=false){
     const full=String(name||'').trim();
@@ -1018,24 +1033,28 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(!appid)return;
     const details=await rpc('SteamGameDetails',{appid:String(appid)});
     if(details?.type!=='game')return;
-    if(expectedTitle&&steamTitleKey(details.name)!==steamTitleKey(expectedTitle))return;
+    if(expectedTitle&&titleKey(details.name)!==titleKey(expectedTitle))return;
     return details;
   }
-  async function findSteamMatches(name,stillRelevant){
-    const wanted=steamTitleKey(name);
+  async function findSteamMatches(name,stillRelevant,onAmbiguous,steamOnly=false){
+    const wanted=titleKey(name);
+    if(!wanted)return [];
     const terms=steamSearchTerms(name);
+    const cleaned=cleanTitle(name);
+    if(cleaned&&cleaned!==terms[0])terms.splice(1,0,cleaned);
     let candidate;
     for(const term of terms){
       if(!stillRelevant())return [];
       const result=await rpc('SearchSteamGames',{term});
       if(result?.error)throw Error(result.error);
-      const matches=itemsOf(result).filter(item=>steamTitleKey(item.name)===wanted);
+      const matches=itemsOf(result).filter(item=>titleKey(item.name)===wanted);
       const unique=[...new Map(matches.map(item=>[item.appid,item])).values()];
       if(unique.length>1)return unique;
       if(unique.length===1){candidate=unique[0];break;}
     }
     if(!stillRelevant())return [];
-    if(!candidate)candidate=await rpc('GetSteamGridDBSteamAppId',{term:terms[terms.length-1]});
+    if(!candidate&&!steamOnly)candidate=await rpc('GetSteamGridDBSteamAppId',{term:terms[terms.length-1]});
+    if(candidate?.ambiguous&&stillRelevant())onAmbiguous?.();
     if(!candidate?.appid||!stillRelevant())return [];
     const details=await confirmedSteamGame(candidate.appid,name);
     return details?[details]:[];
@@ -1044,13 +1063,19 @@ const PluginEntryPointMain = () => ({default: function start() {
   function clearLinkReload(){
     pendingLinkReload=undefined;
   }
-  function finishGameLink(id,links){
+  function finishGameLink(id,links,manual=false){
     id=Number(id)>>>0;
+    ambiguousLinks.delete(id);
     const previous=officialApp(id);
     acceptLinks(links);
     metadata.delete(id);
     metadataRetry.delete(id);
     metadataInflight.delete(id);
+    if(manual){
+      const link=linked(id);
+      if(link?.steam_appid||link?.igdb_id)pendingArtwork.add(id);
+      else pendingArtwork.delete(id);
+    }
     if(stopped||(viewedApp()!==id&&lastSelection!==id))return;
     const native=officialApp(id);
     clearLinkReload();
@@ -1075,28 +1100,39 @@ const PluginEntryPointMain = () => ({default: function start() {
         const candidates=[...apps.values()].filter(a=>(Number(a?.appid)>>>0)>=0x80000000&&!linked(a.appid)?.dont_link&&Date.now()>=(backgroundRetry.get(Number(a.appid)>>>0)||0)&&!linked(a.appid)?.steam_appid&&Date.now()>=(autoLinkRetry.get(Number(a.appid)>>>0)||0));
         if(!candidates.length)return;id=Number(candidates[autoLinkCursor++%candidates.length].appid)>>>0;
       }
-      const app=apps.get(id)||apps.get(id|0),name=String(app?.display_name||'').trim(),wanted=steamTitleKey(name);
+      const app=apps.get(id)||apps.get(id|0),name=String(app?.display_name||'').trim(),wanted=titleKey(name);
       if(wanted.length<2||autoInflight.has(id))return;autoInflight.set(id,true);claimed=id;
       (id===selected?autoLinkRetry:backgroundRetry).set(id,Date.now()+300000);
       const local=[];
-      for(const [key,value] of apps){const native=Number(value?.appid??key)>>>0;if(native>0&&native<0x80000000&&steamTitleKey(value?.display_name)===wanted)local.push({appid:native,name:value.display_name});}
-      let matches=local;
-      if(!matches.length && id===selected){
-        if(linked(id)?.overrides?.description){fetchMedia(id,linked(id));return;}
-        toastId='auto-link-'+id;
-        matches=await findSteamMatches(name,()=>!stopped&&viewedApp()===id&&qolSettings.autoLink&&
-          !linked(id)?.dont_link&&!linked(id)?.steam_appid&&!manualLinkSearches.has(id));
+      for(const [key,value] of apps){const native=Number(value?.appid??key)>>>0;if(native>0&&native<0x80000000&&titleKey(value?.display_name)===wanted)local.push({appid:native,name:value.display_name});}
+      const stillRelevant=()=>!stopped&&qolSettings.autoLink&&!manualLinkSearches.has(id)&&
+        !linked(id)?.dont_link&&!linked(id)?.steam_appid&&String(app?.display_name||'').trim()===name&&
+        (id!==selected||viewedApp()===id);
+      let matches=local,ambiguous=false;
+      // A single owned Steam game can hide another game with the same title.
+      if(local.length===1||(!local.length&&id===selected)){
+        if(!matches.length&&linked(id)?.overrides?.description){fetchMedia(id,linked(id));return;}
+        if(id===selected)toastId='auto-link-'+id;
+        const remote=await findSteamMatches(name,stillRelevant,()=>{ambiguous=true;});
+        matches=local.concat(remote);
       }
-      const unique=[...new Map(matches.map(item=>[item.appid,item])).values()];
-      if(stopped||!qolSettings.autoLink||linked(id)?.dont_link||linked(id)?.steam_appid||manualLinkSearches.has(id))return;
-      if(id===selected&&(viewedApp()!==id||String(app?.display_name||'').trim()!==name))return;
+      const unique=[...new Map(matches.map(item=>[Number(item.appid),item])).values()];
+      if(!stillRelevant())return;
+      const reportAmbiguity=()=>{
+        ambiguousLinks.set(id,name);
+        if(id===selected)showGlobalToast('auto-link-'+id,ambiguousLinkStatus,{duration:4000});
+        toastId=undefined;
+      };
+      if(ambiguous||unique.length>1)return reportAmbiguity();
+      ambiguousLinks.delete(id);
       if(unique.length===0&&id===selected&&!linked(id)?.overrides?.description){
         toastId='auto-link-'+id;
         const found=await searchIgdb(name);
         if(found?.error){log('IGDB',found.error);autoLinkRetry.set(id,Date.now()+30000);return;}
-        const games=matchIgdb(found,name).sort(rankIgdbPopularity);
+        const games=matchIgdb(found,name);
         if(stopped||viewedApp()!==id||manualLinkSearches.has(id)||!qolSettings.autoLink||
           linked(id)?.dont_link||linked(id)?.steam_appid||linked(id)?.overrides?.description||games.length===0)return;
+        if(games.length>1)return reportAmbiguity();
         const game=games[0],overrides={};
         for(const k of ['name','description','developers','publishers','release_date'])if(game[k])overrides[k]=game[k];
         if(!Object.keys(overrides).length)return;
@@ -1105,8 +1141,9 @@ const PluginEntryPointMain = () => ({default: function start() {
         if(saved?.ok){finishGameLink(id,saved.links);showGlobalToast(toastId,'Linked with IGDB.',{duration:3500});toastId=undefined;}
         return;
       }
-      if(unique.length!==1)return;
-      const result=await rpc('SetAutomaticSteamLink',{payload:JSON.stringify({appid:id,steam_appid:unique[0].appid,name:unique[0].name})});
+      const match=unique[0];
+      if(!match||!stillRelevant())return;
+      const result=await rpc('SetAutomaticSteamLink',{payload:JSON.stringify({appid:id,steam_appid:match.appid,name:match.name})});
       if(result?.ok){
         autoInflight.delete(id);
         claimed=undefined;
@@ -1127,28 +1164,38 @@ const PluginEntryPointMain = () => ({default: function start() {
   const artworkRetry = new Map();
   const artworkMaskCheckAt = new Map();
   const artworkKnownMasks = new Map();
+  const pendingArtwork = new Set();
   let artworkFocus, artworkSince, artworkBusy = false;
 
-  async function fillArtwork(id, app, native) {
+  function artworkCacheKey(id,app,link){
+    return id+':'+(link?.steam_appid||(link?.igdb_id?'igdb:'+link.igdb_id:matchName(app.display_name)));
+  }
+
+  async function fillArtwork(id, app, native, manual=false) {
     const accountId = () => String(window.appStore?.m_cm?.steamid?.GetAccountID?.() ||
       window.friendStore?.currentUserSteamID?.GetAccountID?.() || '');
     const account = accountId();
     if (!account) return;
-    const current = () => !stopped && artworkFocus === id && artworkTarget() === id && accountId() === account;
+    const link=linked(id);
+    const title=String(app.display_name||'').trim();
+    const artworkKey=artworkCacheKey(id,app,link);
+    const current = () => !stopped && (manual||artworkFocus===id&&artworkTarget()===id) &&
+      accountId()===account && artworkCacheKey(id,app,linked(id))===artworkKey &&
+      (link?.steam_appid||link?.igdb_id||ambiguousLinks.get(id)!==title);
+    if(!current())return;
     const readMask = async () => {
       const state = await rpc('ShortcutArtworkMask', {payload: JSON.stringify({account, appid: String(id)})});
       if (!Number.isInteger(state?.mask)) throw Error('Steam grid unavailable');
       return state.mask;
     };
     let occupied = await readMask();
-    const artworkKey = id + ':' + (native || matchName(app.display_name));
     artworkKnownMasks.set(artworkKey, occupied);
     const missing = slot => {
       const overview = window.appStore?.m_mapApps?.get(id) || window.appStore?.m_mapApps?.get(id|0);
       return overview && !(occupied & (1 << slot));
     };
-    let searched = false, igdb;
-    const artworkName = linked(id)?.overrides?.name || linked(id)?.name || app.display_name;
+    let igdb;
+    const artworkName = link?.overrides?.name || link?.name || title;
     const slots=[0,1,2,3].filter(missing),toastId='artwork-'+id;
     let completed=0,updated=0,failed=0,sourceLabel='Steam',finishedNormally=true,igdbSearchStarted=0;
     const artworkProgress=source=>{
@@ -1169,27 +1216,40 @@ const PluginEntryPointMain = () => ({default: function start() {
     };
     if(slots.length)artworkProgress('Preparing game artwork');
     try {
+    let ambiguous=false,skipFallback=false;
+    if(slots.length&&!native&&!link?.igdb_id){
+      artworkProgress('Searching Steam artwork');
+      const matches=await findSteamMatches(title,current,()=>{ambiguous=true;});
+      if(!current()||ambiguous||matches.length>1){finishedNormally=false;return;}
+      if(matches.length===1&&!link?.dont_link)native=Number(matches[0].appid);
+    }
     for (const slot of slots) {
       if (!current()){finishedNormally=false;return;}
       try {
         let image;
-        if (!native && !searched && !linked(id)?.dont_link) {
-          searched = true;
-          artworkProgress('Searching Steam artwork');
-          const matches = await findSteamMatches(app.display_name,current).catch(error=>{
-            log('Steam artwork lookup',error);
-            return [];
-          });
-          if (matches.length === 1) native = Number(matches[0].appid);
-        }
         if (native) {
           artworkProgress('Downloading Steam artwork');
           image = await artworkResult('GetSteamArtwork', {payload: JSON.stringify({appid: native, slot})});
         }
         if (!image?.data && current() && missing(slot)) {
+          if(skipFallback)continue;
+          if(!igdb&&!link?.igdb_id){
+            // An explicit Steam ID permits Steam artwork, but a fallback by
+            // name must still be unambiguous.
+            if(link?.steam_appid){
+              const matches=await findSteamMatches(artworkName,current,()=>{ambiguous=true;});
+              if(!current()){finishedNormally=false;return;}
+              if(ambiguous||matches.length>1||matches.length===1&&Number(matches[0].appid)!==native){
+                skipFallback=true;continue;
+              }
+            }
+            igdb=artworkIgdbGame(id,title).catch(error=>{log('IGDB artwork',error);return {};});
+          }
+          if(igdb&&(await igdb).ambiguous){skipFallback=true;continue;}
+          if(!current()){finishedNormally=false;return;}
           const assetType = slot === 1 ? 'hero' : slot === 2 ? 'logo' : slot === 0 || slot === 3 ? 'grid' : '';
           const dimension = slot === 0 ? '600x900' : slot === 3 ? '920x430' : 'all';
-          if (assetType) {
+          if (assetType&&!link?.igdb_id) {
             artworkProgress('Downloading SteamGridDB artwork');
             image = await artworkResult('GetSteamGridDBArtwork', {payload: JSON.stringify({
               name: artworkName, asset_type: assetType, dimension
@@ -1197,6 +1257,7 @@ const PluginEntryPointMain = () => ({default: function start() {
               log('SteamGridDB artwork',error);
               return null;
             });
+            if(image?.ambiguous){skipFallback=true;continue;}
           }
         }
         if (!image?.data && current() && missing(slot)) {
@@ -1244,6 +1305,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       }
     }
     } finally {
+      if(!current())artworkRetry.delete(artworkKey);
       if(finishedNormally&&completed===slots.length&&slots.length&&updated)showGlobalToast(toastId,'Updated '+updated+' game artwork item'+(updated===1?'':'s')+(failed?'; some artwork could not be downloaded.':'')+' 100%',{duration:3500});
       else if(finishedNormally&&completed===slots.length&&failed)showGlobalToast(toastId,'Could not download game artwork.',{duration:4000});
       else clearGlobalToast(toastId);
@@ -1261,7 +1323,8 @@ const PluginEntryPointMain = () => ({default: function start() {
         let result;
         try{result=await artworkWithTimeout(searchIgdb(name),'IGDB search',5000);}
         catch(error){igdbSearchInflight.delete(searchKey);throw error;}
-        const matches = matchIgdb(result, name).sort(rankIgdbPopularity);
+        const matches = matchIgdb(result, name);
+        if(matches.length>1)return {ambiguous:true};
         game = matches[0];
       }
       if (game?.error) log('IGDB artwork', game.error);
@@ -1280,6 +1343,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   async function artworkResult(method, args) {
     const deadline=Date.now()+30000;
     const job = await artworkWithTimeout(rpc(method, args), method+' request');
+    if(job?.ambiguous)return job;
     if (!job?.token) return;
     let result;
     do {
@@ -1352,14 +1416,23 @@ const PluginEntryPointMain = () => ({default: function start() {
       artworkFocus = id;
       artworkSince = Date.now();
     }
-    if (!id || id < 0x80000000 || artworkBusy || Date.now() - artworkSince < 450 ||
-        !window.SteamClient?.Apps?.SetCustomArtworkForApp) return;
+    if(artworkBusy||!window.SteamClient?.Apps?.SetCustomArtworkForApp)return;
+    // Saving a link may close the properties dialog and briefly change focus.
+    const manual=pendingArtwork.size>0;
+    if(manual){
+      id=pendingArtwork.values().next().value;
+      pendingArtwork.delete(id);
+    }
+    if(!id||id<0x80000000||(!manual&&Date.now()-artworkSince<450))return;
     const apps = window.appStore?.m_mapApps;
     const app = apps?.get(id) || apps?.get(id|0);
     if (!app?.display_name) return;
-    const native = Number(linked(id)?.steam_appid);
-    const key = id + ':' + (native || matchName(app.display_name));
-    if (Date.now() < (artworkRetry.get(key) || 0)) {
+    const link=linked(id);
+    const native=Number(link?.steam_appid);
+    const igdbId=link?.igdb_id;
+    if(!native&&!igdbId&&ambiguousLinks.get(id)===String(app.display_name).trim())return;
+    const key=artworkCacheKey(id,app,link);
+    if (!manual&&Date.now() < (artworkRetry.get(key) || 0)) {
       if (Date.now() >= (artworkMaskCheckAt.get(key) || 0)) {
         artworkMaskCheckAt.set(key, Date.now() + 1500);
         checkArtworkReset(id, key).catch(error => log('Artwork reset check', error));
@@ -1368,7 +1441,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     }
     artworkRetry.set(key, Date.now() + 300000);
     artworkBusy = true;
-    fillArtwork(id, app, native).catch(error => log('Steam artwork', error))
+    fillArtwork(id, app, native, manual).catch(error => log('Steam artwork', error))
       .finally(() => { artworkBusy = false; });
   }
 
@@ -1397,6 +1470,9 @@ const PluginEntryPointMain = () => ({default: function start() {
     const entry=cacheRead(installSizeKey(native));
     return Number.isSafeInteger(entry?.bytes)&&entry.bytes>0?entry:undefined;
   }
+  function installSizeSource(id){
+    return !stopped&&(window.PhalkEpicGames?.installSizeSource?.(id)||window.PhalkGOG?.installSizeSource?.(id));
+  }
   function saveInstallBytes(source,bytes){
     if(stopped||!Number.isSafeInteger(bytes)||bytes<=0)return false;
     cacheWrite(installSizeKey(source),{bytes,at:Date.now()});
@@ -1404,83 +1480,157 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(sizeSource===source)syncInstallSize(viewedApp());
     return true;
   }
-  let hideCalculating;
-  async function steamReactDOM(){
-    const client=window.SP_REACTDOM||window.MILLENNIUM_API?.ReactDOM;
-    if(typeof client?.createRoot==='function')return client;
-    const library=steamModules().urls.find(url=>/\/library\.js(?:\?|$)/.test(url));
-    if(!library)return;
-    const module=await import(library);
-    // Steam's library exports the React DOM client through its module factory.
-    return module.ct?.();
+  const barPanels=new Map(),barObservers=new Map();
+  // The native details panel mounts before the selection watcher runs.
+  const barPanelSelector='.DX26wbzR1iU-';
+  const sizeCaptionToken='#AppDetails_SectionTitle_DiskSpaceRequired';
+  let barLocalize;
+  function barText(token,fallback){
+    const label=barLocalize?.(token);
+    return label&&label!==token?label:fallback;
   }
-  async function diskSpaceCaption(){
-    const token='#AppDetails_SectionTitle_DiskSpaceRequired';
-    const url=steamModules().urls.find(value=>value.includes('chunk~3126832f23.js'));
-    const localize=url?(await import(url))._t:window.LocalizationManager?.LocalizeString?.bind(window.LocalizationManager);
-    const caption=localize?.(token);
-    return caption&&caption!==token?caption:'';
+  function formatCachedSize(bytes){
+    const units=['B','KB','MB','GB','TB'];
+    let unit=0;
+    while(bytes>=1024&&unit<units.length-1){bytes/=1024;unit++;}
+    return bytes.toLocaleString(undefined,{maximumFractionDigits:2})+' '+units[unit];
   }
-  function showCalculating(id){
-    const panels=new Map();
-    let timer,closed=false;
-    function attach(client){
-      if(closed)return;
-      for(const fiber of steamDataFibers()){
-        const panel=fiber.stateNode;
-        if(typeof panel?.BUserHasContentToClaim!=='function'||(Number(panel.props?.overview?.appid)>>>0)!==id)continue;
-        const host=fiber.child?.stateNode;
-        if(host?.nodeType!==1||panels.has(host))continue;
-        const mount=host.ownerDocument.createElement('div');
-        mount.style.display='contents';
-        mount.setAttribute('role','status');
-        const entry={mount};
-        panels.set(host,entry);
-        let field=fiber.child.child;
-        while(field&&!(typeof field.type==='function'&&String(field.type).includes('#AppDetails_SectionTitle_DiskSpaceRequired'))){
-          field=field.sibling;
-        }
-        const props=field?.memoizedProps;
-        const row=field?.type({...props,details:{...props.details,bHasAnyLocalContent:false,lDiskSpaceRequiredBytes:1}});
-        if(row&&typeof client?.createRoot==='function'){
-          host.prepend(mount);
-          entry.root=client.createRoot(mount);
-          entry.root.render(window.SP_REACT.cloneElement(row,null,'Retrieving...'));
-          continue;
-        }
-        // Use the same layout and typography as Steam's native details row.
-        mount.style.display='';
-        mount.className='pcJlQbCSw0s- -VCaHeSjjEY-';
-        const content=host.ownerDocument.createElement('div');
-        content.className='gQw-04bIsx0-';
-        const caption=host.ownerDocument.createElement('div');
-        caption.className='uTs6uvkNsJc-';
-        const value=host.ownerDocument.createElement('div');
-        value.className='_2a1N51LfkC0- _4EzdSLE1Rtk-';
-        value.textContent='Retrieving...';
-        content.append(caption,value);
-        mount.append(content);
-        const display=text=>{
-          if(closed||!text)return;
-          caption.textContent=text;
-          host.prepend(mount);
-        };
-        if(row?.props?.label)display(row.props.label);
-        else diskSpaceCaption().then(display)
-          .catch(error=>log('Install size caption',error));
+  function barAchievementProgress(id,user){
+    if(!user)return;
+    const current=String(account)===user&&rows.get(id);
+    const compiled=current&&schemaCache.get(id);
+    if(compiled?.row===current&&current)return compiled;
+    const row=current||cacheRead(rowKey(user,id))?.row||cacheRead(manualRowKey(user,id));
+    if(!row?.achievements?.length||row.manualEligible&&!row.manualOptIn)return;
+    const valid=row.achievements.filter(item=>item?.id&&item.name);
+    const unlocked=valid.filter(item=>Object.hasOwn(row.unlocks||{},item.id)).length;
+    return {unlocked,total:valid.length};
+  }
+  function barCloudText(fields){
+    const state=fields.eCloudStatus;
+    const names={0:'Unknown',3:'Synchronized',4:'Checking',5:'OutOfSync',6:'Uploading',7:'Downloading',8:'SyncFailed',9:'Conflict'};
+    const name=names[state];
+    if(!name)return;
+    const text=barText('#AppDetails_CloudStatus_'+name,name.replace(/([a-z])([A-Z])/g,'$1 $2'));
+    return (state===6||state===7)&&Number.isFinite(fields.nCloudProgressPercent)
+      ?text+' '+Math.round(fields.nCloudProgressPercent)+'%':text;
+  }
+  function removeBarRows(host){
+    for(const mount of barPanels.get(host)?.values()||[])mount.remove();
+    barPanels.delete(host);
+  }
+  function updateBarPanel(host){
+    const key=Object.keys(host).find(name=>name.startsWith('__reactFiber$'));
+    const fiber=key&&host[key];
+    const panel=fiber?.return?.stateNode;
+    const {overview,details,onSeek}=panel?.props||{};
+    const id=Number(overview?.appid)>>>0;
+    if(stopped||!host.isConnected||typeof panel?.BUserHasContentToClaim!=='function'||id<0x80000000||!details||
+       (Number(details.unAppID)>>>0)!==id)return removeBarRows(host);
+    const user=String(window.appStore?.m_cm?.steamid?.GetAccountID?.()||window.friendStore?.currentUserSteamID?.GetAccountID?.()||'');
+    const outgoing=barPanels.get(host)||new Map();
+    const wanted=new Map();
+    const native=selector=>host.querySelector(':scope > '+selector+':not([data-phalk-bar])');
+    const firstNative=native('*');
+    const add=(key,title,value,style,anchor)=>wanted.set(key,{title,value,style,anchor});
+    const source=installSizeSource(id);
+    if(source&&(details.bHasAnyLocalContent||!details.lDiskSpaceRequiredBytes)){
+      const cached=readInstallSize(source);
+      if(cached||Date.now()>=(installSizeRetry.get(source)||0)){
+        let field=fiber.child;
+        while(field&&!(typeof field.type==='function'&&String(field.type).includes(sizeCaptionToken)))field=field.sibling;
+        const row=field?.type({...field.memoizedProps,details:{...details,bHasAnyLocalContent:false,lDiskSpaceRequiredBytes:cached?.bytes||1}});
+        const label=row?.props?.label||barText(sizeCaptionToken,'Space Required');
+        const value=cached?(typeof row?.props?.children==='string'?row.props.children:formatCachedSize(cached.bytes)):'Retrieving...';
+        add('size',label,value,'-VCaHeSjjEY-',firstNative);
       }
-      if(!panels.size)timer=setTimeout(()=>attach(client),250);
     }
-    hideCalculating=()=>{
-      closed=true;
-      clearTimeout(timer);
-      hideCalculating=undefined;
-      for(const {root,mount} of panels.values()){
-        root?.unmount();
-        mount.remove();
+    const watch=cloudWatches.get(id);
+    if(!panel.context?.IN_GAMEPADUI&&watch?.fields&&(!watch.user||String(watch.user)===user)&&
+       details.bHasAnyLocalContent&&!host.querySelector('.zYBiAqKq8tI-:not([data-phalk-bar])')){
+      const value=barCloudText(watch.fields);
+      if(value)add('cloud',barText('#AppDetails_SectionTitle_CloudStatus','Cloud Status'),value,'zYBiAqKq8tI- JSJnzULAMjE-',firstNative);
+    }
+    const sameUser=user&&user===playAccount;
+    const play=sameUser&&playtimeDetailsValue(id,details);
+    const minutes=Number(play?.minutes??(details.nPlaytimeForever||overview.minutes_playtime_forever||(sameUser&&playTimes[id|0]?.[0])));
+    const last=Number(play?.lastPlayed??(details.rtLastTimePlayed||overview.rt_last_time_played));
+    const timeRow=native('.lMK7gi3by4c-');
+    const achievementRow=native('.HKa8vVMXnTk-');
+    if(minutes>0&&last>=31536000&&last<8640000000000&&!(details.nPlaytimeForever&&details.rtLastTimePlayed>=31536000)){
+      add('last',barText('#AppDetails_SectionTitle_LastPlayed','Last Played'),new Date(last*1000).toLocaleDateString(),'-VCaHeSjjEY-',timeRow||achievementRow);
+    }
+    if(minutes>0&&!timeRow&&typeof overview.selected_per_client_data?.playtime_left!=='number'&&!details.unTimedTrialSecondsAllowed){
+      const value=minutes<60?minutes+' min':(minutes/60).toLocaleString(undefined,{maximumFractionDigits:1})+' h';
+      add('play',barText('#AppDetails_SectionTitle_PlayTime','Play Time'),value,'lMK7gi3by4c-',achievementRow);
+    }
+    if(onSeek&&!achievementRow){
+      const progress=barAchievementProgress(id,user);
+      if(progress?.total&&(overview.installed||progress.unlocked)){
+        add('achievements',barText('#AppDetails_SectionTitle_Achievements','Achievements'),progress.unlocked+'/'+progress.total,'HKa8vVMXnTk-',null);
       }
-    };
-    steamReactDOM().catch(error=>log('Install size indicator',error)).then(attach);
+    }
+    for(const [key,mount] of outgoing)if(!wanted.has(key)){mount.remove();outgoing.delete(key);}
+    for(const [key,{title,value,style,anchor}] of wanted){
+      let mount=outgoing.get(key);
+      if(mount?.parentNode!==host){
+        const doc=host.ownerDocument;
+        mount=doc.createElement('div');
+        mount.dataset.phalkBar=key;
+        mount.className='pcJlQbCSw0s- '+style;
+        const content=doc.createElement('div');
+        content.className='gQw-04bIsx0-';
+        const caption=doc.createElement('div');
+        caption.className='uTs6uvkNsJc-';
+        const amount=doc.createElement('div');
+        amount.className='_2a1N51LfkC0- _4EzdSLE1Rtk-';
+        content.append(caption,amount);
+        mount.append(content);
+        outgoing.set(key,mount);
+        host.insertBefore(mount,anchor?.parentNode===host?anchor:null);
+      }
+      const content=mount.firstChild;
+      if(content.firstChild.textContent!==title)content.firstChild.textContent=title;
+      if(content.lastChild.textContent!==value)content.lastChild.textContent=value;
+    }
+    if(outgoing.size)barPanels.set(host,outgoing);
+    else barPanels.delete(host);
+  }
+  function watchBarPanels(){
+    for(const doc of steamDataDocuments()){
+      if(!doc?.defaultView||barObservers.has(doc))continue;
+      const observer=new doc.defaultView.MutationObserver(records=>{
+        const panels=new Set();
+        for(const record of records){
+          const host=record.target.closest?.(barPanelSelector);
+          if(host)panels.add(host);
+          for(const node of record.addedNodes){
+            if(node.nodeType!==1)continue;
+            if(node.matches(barPanelSelector))panels.add(node);
+            for(const child of node.querySelectorAll(barPanelSelector))panels.add(child);
+          }
+        }
+        for(const host of panels)updateBarPanel(host);
+        for(const host of barPanels.keys())if(!host.isConnected)removeBarRows(host);
+      });
+      observer.observe(doc,{childList:true,subtree:true});
+      barObservers.set(doc,observer);
+      for(const host of doc.querySelectorAll(barPanelSelector))updateBarPanel(host);
+    }
+    for(const [doc,observer] of barObservers)if(!doc.defaultView||doc.defaultView.closed){
+      observer.disconnect();
+      barObservers.delete(doc);
+    }
+  }
+  function stopBarPanels(){
+    for(const observer of barObservers.values())observer.disconnect();
+    barObservers.clear();
+    for(const host of barPanels.keys())removeBarRows(host);
+  }
+  async function loadBarLabels(){
+    const url=steamModules().urls.find(value=>value.includes('chunk~3126832f23.js'));
+    barLocalize=url?(await import(url))._t:window.LocalizationManager?.LocalizeString?.bind(window.LocalizationManager);
+    for(const host of barPanels.keys())updateBarPanel(host);
   }
   async function fetchStoreSize(source){
     const [provider,account,...parts]=source.split('.');
@@ -1501,7 +1651,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       log('Store install size',error);
     }finally{
       installSizeRequests.delete(source);
-      if(sizeSource===source)hideCalculating?.();
+      for(const host of barPanels.keys())updateBarPanel(host);
     }
   }
   function applyInstallSize(id,details){
@@ -1556,7 +1706,6 @@ const PluginEntryPointMain = () => ({default: function start() {
     else setTimeout(reopen,32);
   }
   function resetInstallSize(){
-    hideCalculating?.();
     const store=window.appDetailsStore;
     const data=store?.m_mapAppData?.get(sizeApp)||store?.m_mapAppData?.get(sizeApp|0);
     const restore=originalSize;
@@ -1567,7 +1716,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(data?.details&&restore)store.AppDetailsChanged({...data.details,...restore});
   }
   function syncInstallSize(id){
-    const source=!stopped&&(window.PhalkEpicGames?.installSizeSource?.(id)||window.PhalkGOG?.installSizeSource?.(id));
+    const source=installSizeSource(id);
     const changed=sizeApp!==id||sizeSource!==source;
     if(changed){
       resetInstallSize();
@@ -1578,7 +1727,6 @@ const PluginEntryPointMain = () => ({default: function start() {
     const cached=readInstallSize(source);
     if(changed&&(!cached||Date.now()-cached.at>=cacheDay)&&Date.now()>=(installSizeRetry.get(source)||0)){
       if(!installSizeRequests.has(source))installSizeRequests.set(source,fetchStoreSize(source));
-      if(!cached)showCalculating(id);
     }
     if(!cached)return;
     sizeBytes=cached.bytes;
@@ -1589,8 +1737,11 @@ const PluginEntryPointMain = () => ({default: function start() {
     try{
       const id=viewedApp();
       syncInstallSize(id);
+      watchBarPanels();
+      for(const host of barPanels.keys())updateBarPanel(host);
     }catch(error){log('Install size display',error);}
     installShortcutLogoPosition();
+    try{watchFriendIcons();}catch(error){log('Friend game icons',error);}
     try { watchArtwork(artworkTarget()); } catch (error) { log("Artwork focus", error); }
     try{installActivityLinks();installFriendsGameplayInfo();watchControllerPanelDetails();const id=viewedApp(),changed=lastSelection!==id;watchExternalPlaytimeFocus(id);if(changed){lastSelection=id;pollCloudStatus(runningShortcuts());}syncSelectedController(id);syncControllerPanel(id);if(changed){if(id>0)prepareSelected(id,true);if(id>=0x80000000){const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed(true);}}}
     catch(e){log('Selected shortcut',e);}finally{if(!stopped)panelTimer=setTimeout(watchSelectedShortcut,100);}
@@ -1964,6 +2115,94 @@ const PluginEntryPointMain = () => ({default: function start() {
     friendsGameplayInfoDispose=()=>{if(service.GetFriendsGameplayInfo===linkedGameplayInfo)service.GetFriendsGameplayInfo=original;};
     refreshFriendsGameplayInfo();
   }
+  const friendIconLookups=new Map(),friendIcons=new Map();
+  let nextFriendIconScan=0;
+  function friendGameTitle(placeholder){
+    const key=Object.keys(placeholder).find(name=>name.startsWith('__reactFiber$'));
+    for(let fiber=key&&placeholder[key];fiber;fiber=fiber.return){
+      const friend=fiber.stateNode?.props?.friend||fiber.memoizedProps?.friend;
+      const persona=friend?.persona;
+      if(!persona)continue;
+      if(!persona.is_in_nonsteam_game||persona.m_unGamePlayedAppID)return '';
+      return String(persona.GetCurrentGameName?.()||persona.m_strGameExtraInfo||'').trim();
+    }
+    return '';
+  }
+  function friendGameIcon(title){
+    const search=title;
+    const key=titleKey(title);
+    if(key.length<2||title.length>200)return;
+    let entry=friendIconLookups.get(key);
+    if(!entry||entry.until<=Date.now()){
+      entry={until:Date.now()+300000};
+      friendIconLookups.set(key,entry);
+      const current=()=>!stopped&&friendIconLookups.get(key)===entry;
+      findSteamMatches(title,current,undefined,true).then(async matches=>{
+        if(!current())return;
+        if(matches.length===1){
+          entry.appid=Number(matches[0].appid);
+          return;
+        }
+        const icon=await artworkResult('GetSteamGridDBArtwork',{payload:JSON.stringify({
+          name:search,asset_type:'icon',dimension:'all'
+        })});
+        if(current()&&icon?.data&&['png','jpg'].includes(icon.format)){
+          entry.icon='data:image/'+icon.format+';base64,'+icon.data;
+        }
+      }).catch(error=>log('Friend game icon',error));
+    }
+    const info=entry.appid&&window.appInfoStore?.GetAppInfo?.(entry.appid);
+    const url=entry.icon||achievementIcon(info?.icon_url)||(entry.appid&&gameIcon(entry.appid));
+    if(url&&url!==entry.failedUrl)return {url,entry};
+  }
+  function removeFriendIcon(placeholder){
+    const icon=friendIcons.get(placeholder);
+    if(!icon)return;
+    icon.image.remove();
+    placeholder.style.display=icon.display;
+    friendIcons.delete(placeholder);
+  }
+  function watchFriendIcons(){
+    if(stopped||Date.now()<nextFriendIconScan)return;
+    nextFriendIconScan=Date.now()+1000;
+    const visible=new Set();
+    for(const doc of steamDataDocuments(true)){
+      for(const placeholder of doc.querySelectorAll('.FriendInGameIcon > .FriendInGameIcon_NA')){
+        const title=friendGameTitle(placeholder);
+        if(!title)continue;
+        const icon=friendGameIcon(title);
+        if(!icon)continue;
+        visible.add(placeholder);
+        const previous=friendIcons.get(placeholder);
+        if(previous?.url===icon.url&&previous.image.isConnected)continue;
+        removeFriendIcon(placeholder);
+        const image=doc.createElement('img');
+        image.className='gameIcon';
+        image.alt=title;
+        image.draggable=false;
+        image.style.display='none';
+        const record={image,url:icon.url,display:placeholder.style.display};
+        friendIcons.set(placeholder,record);
+        image.onload=()=>{
+          if(stopped||friendIcons.get(placeholder)!==record||friendGameTitle(placeholder)!==title)return;
+          placeholder.style.display='none';
+          image.style.display='';
+        };
+        image.onerror=()=>{
+          icon.entry.failedUrl=icon.url;
+          if(friendIcons.get(placeholder)===record)removeFriendIcon(placeholder);
+        };
+        placeholder.after(image);
+        image.src=icon.url;
+      }
+    }
+    for(const placeholder of friendIcons.keys())if(!visible.has(placeholder))removeFriendIcon(placeholder);
+    for(const [key,entry] of friendIconLookups)if(entry.until<=Date.now())friendIconLookups.delete(key);
+  }
+  function stopFriendIcons(){
+    for(const placeholder of friendIcons.keys())removeFriendIcon(placeholder);
+    friendIconLookups.clear();
+  }
   function installNativeActivity(){
     if(activityDispose)return;
     const api=window.MILLENNIUM_API;let store;
@@ -2099,7 +2338,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     }
   }
   // Read the native data consumers from the desktop and Big Picture windows.
-  function* steamDataFibers(includePopups=false,selector='div') {
+  function steamDataDocuments(includePopups=false){
     const documents=new Set();
     if (typeof document!=='undefined') documents.add(document);
     try {
@@ -2120,7 +2359,10 @@ const PluginEntryPointMain = () => ({default: function start() {
         }
       } catch {}
     }
-    for (const doc of documents) {
+    return documents;
+  }
+  function* steamDataFibers(includePopups=false,selector='div') {
+    for (const doc of steamDataDocuments(includePopups)) {
       const visited=new Set();
       for (const element of doc.querySelectorAll?.(selector)||[]) {
         const key=Object.keys(element).find(name=>name.startsWith('__reactFiber$'));
@@ -3382,6 +3624,40 @@ const PluginEntryPointMain = () => ({default: function start() {
     },[]);
     return createSettingsUI(React,nativeSettingsControls);
   }
+  async function gameLinkResults(source,items){
+    const counts=new Map();
+    for(const item of items){
+      const key=titleKey(item.name);
+      counts.set(key,(counts.get(key)||0)+1);
+    }
+    const results=await Promise.all(items.map(async item=>{
+      const key=titleKey(item.name);
+      if(!key||counts.get(key)<2)return {source,item};
+      let details=item;
+      if(source==='steam'){
+        try{details=await rpc('SteamGameDetails',{appid:String(item.appid)});}
+        catch(error){log('Game link details',error);details={};}
+      }
+      const year=releaseYear(details);
+      const developer=developerNames(details).join(', ').trim();
+      return {source,item,subtitle:[year,developer].filter(Boolean).join(' · ')};
+    }));
+    const labels=new Map();
+    for(const result of results){
+      if(result.subtitle===undefined)continue;
+      const key=titleKey(result.item.name)+'|'+result.subtitle;
+      labels.set(key,(labels.get(key)||0)+1);
+    }
+    for(const result of results){
+      if(result.subtitle===undefined)continue;
+      const key=titleKey(result.item.name)+'|'+result.subtitle;
+      if(!result.subtitle||labels.get(key)>1){
+        const id=source==='steam'?'AppID '+result.item.appid:'IGDB '+result.item.id;
+        result.subtitle=[result.subtitle,id].filter(Boolean).join(' · ');
+      }
+    }
+    return results;
+  }
   function GamePropertiesPanel({appid}) {
     const React=window.SP_REACT,h=React.createElement;
     const entry=linked(appid)||{},shortcut=appid>=0x80000000;
@@ -3391,7 +3667,9 @@ const PluginEntryPointMain = () => ({default: function start() {
     const [igdb,setIgdb]=React.useState(()=>({id:entry.igdb_id,media:entry.media,name:entry.name}));
     const [search,setSearch]=React.useState(game?.display_name||entry.name||'');
     const [results,setResults]=React.useState([]);
-    const [linkStatus,setLinkStatus]=React.useState('');
+    const [linkStatus,setLinkStatus]=React.useState(()=>
+      !entry.steam_appid&&!entry.dont_link&&qolSettings.autoLink&&
+      ambiguousLinks.get(Number(appid)>>>0)===String(game?.display_name||'').trim()?ambiguousLinkStatus:'');
     const [musicStatus,setMusicStatus]=React.useState('');
     const [track,setTrack]=React.useState(null);
     const [playing,setPlaying]=React.useState(false);
@@ -3565,6 +3843,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       }
       const response=await rpc('SetShortcutPreferences',{payload:JSON.stringify({appid,dont_play_music:dontPlayMusic,dont_link:value})});
       if(!response?.ok)throw Error(response?.error||'Could not save game preferences.');
+      ambiguousLinks.delete(Number(appid)>>>0);
       acceptLinks(response.links||{});setDontLink(value);
       setLinkStatus(value?'Automatic linking disabled for this game.':'Automatic linking enabled for this game.');
     }
@@ -3586,7 +3865,7 @@ const PluginEntryPointMain = () => ({default: function start() {
               if(found.size>=15)break;
             }
             const entries=[...found.values()];
-            setResults(entries.map(item=>({source,item})));
+            setResults(await gameLinkResults(source,entries));
             if(!entries.length)setLinkStatus('No Steam results found. Try a shorter title or Search IGDB.');
             return;
           }
@@ -3596,7 +3875,7 @@ const PluginEntryPointMain = () => ({default: function start() {
         }
         if(response?.error) throw Error(response.error);
         const entries=itemsOf(response);
-        setResults(entries.map(item=>({source,item})));
+        setResults(await gameLinkResults(source,entries));
         if(!entries.length)setLinkStatus('No matching games found.');
       });
     }
@@ -3621,7 +3900,7 @@ const PluginEntryPointMain = () => ({default: function start() {
           overrides:fields,igdb_id:igdb.id,media:igdb.media};
         const response=await rpc('SetSteamLink',{payload:JSON.stringify(request)});
         if(!response?.ok)throw Error(response?.error||'Could not save game details.');
-        finishGameLink(appid,response.links||{});
+        finishGameLink(appid,response.links||{},true);
         if(remove){setFields({});setSteamApp('');setIgdb({});}
         setLinkStatus(remove?'Link and overrides removed.':'Game link saved.');
       });
@@ -3712,8 +3991,10 @@ const PluginEntryPointMain = () => ({default: function start() {
         text('Find a game',search,setSearch),
         h('div',{style:actions},action('Search Steam',()=>lookup('steam')),action('Search IGDB',()=>lookup('igdb'))),
         ui.status(linkStatus,{role:'status'}),
-        results.length?h('div',{style:actions},...results.map(({source,item})=>
-          ui.button(item.name,{key:source+':'+(item.appid||item.id),disabled:panelBusy,onClick:()=>choose(source,item)}))):null,
+        results.length?h('div',{style:actions},...results.map(({source,item,subtitle})=>
+          ui.button(subtitle?h('span',{style:{display:'block',lineHeight:'1.35',padding:'6px 0'}},
+            item.name,h('span',{style:{display:'block',fontSize:'0.85em',opacity:0.85}},subtitle)):item.name,
+            {key:source+':'+(item.appid||item.id),disabled:panelBusy,onClick:()=>choose(source,item)}))):null,
         text('Steam AppID or store URL',steamApp,setSteamApp),
         igdb.id?ui.status('IGDB game ID: '+igdb.id):null,
         ...Object.entries({name:'Name override',description:'Description override',developers:'Developers (comma-separated)',
@@ -4709,11 +4990,13 @@ const PluginEntryPointMain = () => ({default: function start() {
 // ================================================================
 // BEGIN: PhalkLibrary / Startup and cleanup
 // ================================================================
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,createShortcutIcons,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,createShortcutIcons,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installPowerMenu().catch(error=>log('Power menu',error));
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
   try{watchControllerPanelDetails();}catch(e){log('Controller panel initialization',e);}
+  loadBarLabels().catch(error=>log('Details bar captions',error));
+  try{watchBarPanels();}catch(e){log('Details bar',e);}
   log('Standalone frontend started');
   scheduleControllerSync();
   panelTimer=setTimeout(watchSelectedShortcut,0);
