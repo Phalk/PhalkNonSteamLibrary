@@ -1,0 +1,143 @@
+# Changelog
+
+## 0.3.3
+
+- Automatic linking now finds more games, even when Steam's search misses the full title or the shortcut uses a different kind of dash.
+- SteamGridDB artwork searches now prioritize exact titles for shortcuts without a Steam link.
+- IGDB backgrounds and wide covers now fill the space with a centered crop, removing the blurred edges.
+- **Achievement source** now shows which files contain the local achievement list and your progress. Open text files in Notepad or locate binary files in File Explorer.
+- Local achievements refresh when you close the game, so Steam shows the latest progress saved to disk.
+- **Manual Achievements** can now find more Steam games for shortcuts that haven't been linked yet.
+- Use **Download / Replace Music** to get a track for the first time or replace the current one.
+- On desktop, the game page now updates installation progress, pause and resume controls, cloud status and uninstall progress while you stay on the page more consistently.
+- GOG no longer downloads identical saves on launch just because their timestamps differ.
+- Steam now shows **Out of Sync** when local saves are waiting to upload. Even quick transfers show progress through completion.
+
+
+## 0.3.2
+
+- Fixed GOG games that started uploading saves before the game closed when launched through a separate launcher.
+- Steam now shows the last known cloud status when switching games, reducing layout shifts on Desktop.
+- Upload progress is easier to see for small saves that sync quickly.
+
+## 0.3.1
+
+- Epic and GOG Cloud saves are now integrated into Steam's native interface.
+- Fixed several bugs and improved stability.
+
+## 0.3.0
+
+- Added experimental Epic and GOG cloud saves, disabled by default for each game. Game Properties now shows local and cloud status and offers manual refresh, sync, upload, download, and access to the local save folder.
+- Syncs saves around game sessions: downloads cloud saves when needed and uploads local changes after the game closes. Progress and results are shown, and a conflict does not block launching or closing the game.
+- Added **Import Game [Phalk NSL]** under Steam's **Add Game** menu. It detects Epic or GOG installs from the selected executable; otherwise, players can choose an IGDB match or add a local game.
+- Import searches show games only, ordered by popularity. Folder browsing is available when an existing Epic or GOG install needs to be selected manually.
+- Added **Game launch parameters** for Epic and GOG games in Desktop and Big Picture.
+- Added **[Phalk NSL]** to the Import Installed Game, Check for updates, Update, and Uninstall menu items.
+- Added a shared notification popup for useful background activity, showing progress when available.
+- Improved required install size display for Epic and GOG games. IGDB artwork searches now stop after five seconds, and IGDB community content stays within the library's main column.
+
+## 0.2.6
+- Emergency fix: restored Steam game linking search. This also restores automatic linking searches.
+- Improved manual Steam linking search with broader title variants and a visible message when no results are found. Automatic match criteria are unchanged.
+
+## 0.2.5
+- Full Big Picture support: All plugin features are now accessible in Big Picture. Open plugin settings through **Nate's Plugins Hub** and choose **Phalk Non-Steam Library Properties** from a game's context menu to manage its settings and manual achievements.
+- Shows the required disk space for uninstalled Epic Games and GOG titles with or without a Steam link. The plugin uses Legendary and gogdl instead of Steam depot data.
+- Replaced the Big Picture submenu with a single **Phalk Non-Steam Library Properties** action directly below **Manage**.
+- Moved **Sign out of Windows** to the Big Picture power menu, directly below **Exit Steam**.
+- Restores cached Epic Games and GOG installation states at startup, then checks for changes every five minutes. Each Steam account has its own cache.
+- Caches game names and updates installation states immediately after installs, imports and uninstalls. Keeps the last confirmed state if a refresh fails.
+- Reuses recent automatic library checks across restarts to avoid repeating a full sync within five minutes.
+- Checks shortcut icons once per account and shortcut, preserving custom icons and retrying failed checks.
+- Shows installation and update feedback immediately and refreshes progress on the current game page without switching games.
+- Blocks duplicate install and update requests while the backend is starting the operation. Restores the action button if the request fails.
+- Restores missing GOG manifests from the installed build when importing or updating a game, and corrects imported game manifests so installed files are not downloaded again as a full game. Skips unnecessary downloads for current builds and keeps imported games playable if the build cannot be verified.
+- Preserves the installed language during GOG updates and blocks updates when the manifest is missing or mismatched to avoid downloading the entire game again.
+- Added a Big Picture properties window with the same game settings and manual achievements panels as the desktop. Settings and game properties stay expanded for controller navigation.
+- Opens plugin settings through **Nate's Plugins Hub** in Big Picture. The **Back** button closes the game properties window.
+- Moved music redownload and removal actions into game properties and cached playback preferences for faster startup.
+- Reduced startup work by restoring cached installed states and game names immediately, then refreshing store state in the background. Reuses recent automatic library checks across plugin restarts.
+- Unified Epic and GOG shortcut icon checks in a per-account cache, checking each shortcut once and retrying only failed checks.
+- Serialized backend requests across plugin features and added a warning in game properties when the backend disconnects.
+
+## 0.2.2
+- Fixed the Friends Who Play link for non-Steam shortcuts. It now opens the Steam Community page for the linked game's AppID.
+- Steam game searches and game details now use the Steam client's language.
+- Achievement names and descriptions from local files, Steam, Epic Games and GOG now follow the Steam client's language, with English as a fallback when translations are unavailable.
+- Separated achievement caches by language so switching languages loads the correct translations.
+
+## 0.2.1
+- Added Epic and GOG update detection during library refreshes, with version checks cached for 30 minutes. Available updates use Steam's native Update button and can also be started from the game's Manage menu.
+- Added Pause and Resume for Epic and GOG downloads on Windows, suspending the downloader and its workers while Steam and the plugin remain running.
+- Fixed GOG download percentages and supplied native download entries for progress display in Desktop and Big Picture.
+- Fixed a crash when opening Steam Downloads caused by incomplete content-type progress data.
+- Allowed uninstalling a game with an active or paused download: the downloader and its workers are stopped before its installation or partial download folder is removed.
+- Fixed GOG reinstalls incorrectly reporting "Nothing to do" when a previous manifest remained after the game files were removed.
+- Updated SteamGridDB requests to use the current artwork filters.
+- Extended Clean Up to remove current and legacy install-size caches.
+- Updated Epic and GOG shortcut icons and documented external tools, download controls, and update behavior in the README.
+
+## 0.2.0
+- Added optional GOG library integration with sync and Add all, install, launch, uninstall, and existing-install import. If automatic detection misses an existing install, users can select its folder from the game context menu.
+- Added Steam install-size lookup and caching for linked non-Steam shortcuts so Steam can display the required space in its own game details.
+- Added SteamGridDB artwork lookup by normalized, similar game name before IGDB, with a 95% match threshold and no API key required. Missing cover, hero, logo and wide-cover artwork can now be filled from Steam, SteamGridDB, then IGDB.
+
+## 0.1.3
+- Automatically fills missing artwork when a non-Steam shortcut is focused in Desktop or Big Picture mode.
+- Uses Steam artwork first, then IGDB for available covers, backgrounds, logos and wide covers.
+- Checks each field against Steam and the account's grid files before writing to preserve existing custom artwork.
+- Restores default positioning for custom shortcut logos without a saved position, including PNG logos.
+- Fits narrower IGDB screenshots into wide backgrounds with blurred sides.
+
+## 0.1.2
+- Imported Epic and GOG playtime when a shortcut is focused and updated Steam's library details immediately.
+- Imported a newer last-played date from GOG sessions when the service provides it, without replacing a newer local Steam value.
+
+## 0.1.1
+- Added an opt-in Epic auto-add setting that runs the same library synchronization as Add all on plugin startup and every five minutes.
+- Preserved custom Steam shortcut icons during Epic library synchronization, while applying the Epic icon to new shortcuts and shortcuts using the default icon.
+
+## 0.1.0
+- Added an optional Epic Games library module powered by Legendary, with Epic account credentials reused from achievement settings.
+- Added Epic game import, install, launch, and uninstall through Steam, plus shortcut cleanup and existing-install import from game context menus.
+- Added Epic game install-state reporting so Steam and GameMusic can distinguish installed games from uninstalled shortcuts.
+- Added a default Epic install folder and a setting for the Legendary executable path.
+- Added automatic background installation of yt-dlp on first startup; FFmpeg remains optional.
+
+## 0.0.8
+
+- Replaced local GOG database reads with the GOG gameplay API and added independent GOG sign-in in plugin settings.
+- Added Steam achievement notifications for new local, GOG, Epic, and RetroAchievements unlocks while a shortcut game is running.
+- Grouped plugin settings and game properties into collapsible sections, clarified account setup and cache cleanup, and added connection status indicators.
+- Added RetroAchievements account progress as an achievement source after local, GOG, and Epic detection, with manual achievements kept as a separate fallback.
+
+## 0.0.7
+
+- Fixed the mojibake settings icon by using the native Millennium Settings icon.
+
+## 0.0.6
+
+- Fixed inconsistent controller widget visibility when switching between games.
+
+
+## 0.0.5
+
+- Synced friends' gameplay information for linked non-Steam games.
+- Improved controller support metadata and its display in Steam's controller panel for non-Steam shortcuts.
+
+## 0.0.4
+
+- Added a playtime editor for non-Steam shortcuts, including total playtime, the last two weeks, and last played time.
+- Added search to the Manual Achievements properties page.
+- Updated the Steam library immediately when manual achievements are enabled, disabled, or changed.
+
+## 0.0.3
+
+- Added manual achievements from a local `achievements.json` for shortcuts and installed Steam games without official achievements.
+
+## 0.0.2
+
+- Opened news in Steam's native popup with YouTube embeds and source links.
+- Added manual achievements for Steam games without official achievements, with automatic RetroAchievements matching by title.
+- Added Remove Music to Big Picture and blocked automatic redownloads for removed tracks.
+- Added an opt-in to download music for uninstalled Steam games.
