@@ -6,6 +6,7 @@
 - Automatic linking now finds even more games (Yay!).
 - Play Bar Status information (Last Played, Achievements, Install Size etc) now renders in a more uniform way, making it feel more like a native Steam game.
 - When a friend is playing a Non-Steam game instead of the "N/A" empty icon, it'll now show the icon of the game he's playing! (The addon looks for it on Steam then SteamGridDB).
+- SteamGridDB artwork searches choose the most recently released entry when exact game names are duplicated.
 
 ## 0.3.3
 
