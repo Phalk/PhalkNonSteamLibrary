@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5
+
+- Existing IGDB-linked games are checked once for a Steam link through Steam and SteamGridDB.
+- SteamGridDB matches can link to Steam even when the Steam title differs from the shortcut title.
+- Failed checks keep the existing IGDB link and metadata.
+
 ## 0.3.4
 
 - Fixed some minor interface problems.

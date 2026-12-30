@@ -934,6 +934,21 @@ function M.set_auto(req)
   local ok,err=save(data);if not ok then return {error=tostring(err)} end
   return {ok=true,links=data.links}
 end
+function M.mark_steam_recheck(req)
+  local shortcut=valid_id(req.appid,true);local game=tonumber(req.igdb_id)
+  if not shortcut or not game or game<1 or game~=math.floor(game) or req.revision~='igdb-steam-once-1' then
+    return {error='Invalid automatic Steam check'}
+  end
+  local data=M.get();if data.error then return {error=data.error} end
+  local record=data.links[key(shortcut)]
+  if type(record)~='table' or tonumber(record.igdb_id)~=game or record.steam_appid or record.dont_link then
+    return {ok=true,links=data.links,skipped=true}
+  end
+  if record.steam_check_revision==req.revision then return {ok=true,links=data.links} end
+  record.steam_check_revision=req.revision
+  local ok,err=save(data);if not ok then return {error='Could not save: '..tostring(err)} end
+  return {ok=true,links=data.links}
+end
 function M.set_preferences(req)
   local shortcut=valid_id(req.appid,true);if not shortcut then return {error='Invalid shortcut'} end
   if type(req.dont_play_music)~='boolean' or type(req.dont_link)~='boolean' then return {error='Invalid game preferences'} end
@@ -1329,7 +1344,7 @@ local function steamGridResolveGame(http, name, preferNewest)
   if cached and os.time() - cached.at < 7 * 86400 then return cached.id end
   local encoded = require('phalk_config').encode(name)
   local result = steamGridRequest(http, 'GET', 'https://www.steamgriddb.com/api/public/search/autocomplete?term=' .. encoded)
-  if not result or result.success ~= true or type(result.data) ~= 'table' then return nil end
+  if not result or result.success ~= true or type(result.data) ~= 'table' then return nil, nil, true end
   local candidates, seen = {}, {}
   for _, game in ipairs(result.data) do
     if type(game) == 'table' and tonumber(game.id) and not seen[tonumber(game.id)] then
@@ -1375,12 +1390,16 @@ end
 function GetSteamGridDBSteamAppId(term)
   if type(term) ~= 'string' or #term < 2 or #term > 200 then return '{}' end
   local loaded, http = pcall(require, 'http')
-  if not loaded then return '{}' end
-  local gameId, ambiguous = steamGridResolveGame(http, term)
+  if not loaded then return json.encode({error='SteamGridDB HTTP service is unavailable'}) end
+  local gameId, ambiguous, failed = steamGridResolveGame(http, term)
+  if failed then return json.encode({error='SteamGridDB search failed'}) end
   if ambiguous then return json.encode({ambiguous=true}) end
   if not gameId then return '{}' end
   local result = steamGridRequest(http, 'GET', 'https://www.steamgriddb.com/api/public/game/' .. gameId)
-  local data = result and result.success and result.data
+  if not result or result.success ~= true or type(result.data) ~= 'table' then
+    return json.encode({error='SteamGridDB game details are unavailable'})
+  end
+  local data = result.data
   local platforms = type(data) == 'table' and data.platforms
   local steam = type(platforms) == 'table' and platforms.steam
   local id = type(steam) == 'table' and tonumber(steam.id)
@@ -1500,6 +1519,11 @@ function SetAutomaticSteamLink(payload)
   if type(payload)~='string' or #payload>4096 then return '{}' end
   local ok,data=pcall(json.decode,payload);if not ok or type(data)~='table' then return '{}' end
   return json.encode(require('links').set_auto(data))
+end
+function MarkAutomaticSteamLinkCheck(payload)
+  if type(payload)~='string' or #payload>4096 then return '{}' end
+  local ok,data=pcall(json.decode,payload);if not ok or type(data)~='table' then return '{}' end
+  return json.encode(require('links').mark_steam_recheck(data))
 end
 function SetShortcutPreferences(payload)
   if type(payload)~='string' or #payload>4096 then return '{}' end
@@ -2025,6 +2049,10 @@ const PluginEntryPointMain = () => ({default: function start() {
   function immediateInfo(id){const link=linked(id);if(!link)return;const old=metadata.get(id);if(old)return old;const info=infoFromLink(link);if(!link.steam_appid||info.description){metadata.set(id,info);return info;}}
   const linked=id=>steamLinks[String(Number(id)>>>0)];
   const autoLinkRetry=new Map(),ambiguousLinks=new Map();let autoLinkCursor=0;
+  // Recheck each existing IGDB-only link once after this migration is installed.
+  const igdbSteamCheckRevision='igdb-steam-once-1';
+  const pendingIgdbSteamCheck=link=>!!link?.igdb_id&&!link?.steam_appid&&link?.steam_check_revision!==igdbSteamCheckRevision;
+  const finishedIgdbSteamCheck=link=>!!link?.igdb_id&&link?.steam_check_revision===igdbSteamCheckRevision;
   const ambiguousLinkStatus='Could not link automatically because multiple games have the same name.';
   const matchName=name=>String(name||'').normalize('NFKC').trim().replace(/\s+/g,' ').toLocaleLowerCase();
   function cleanTitle(name){
@@ -2060,6 +2088,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   async function confirmedSteamGame(appid,expectedTitle){
     if(!appid)return;
     const details=await rpc('SteamGameDetails',{appid:String(appid)});
+    if(details?.error)throw Error(details.error);
     if(details?.type!=='game')return;
     if(expectedTitle&&titleKey(details.name)!==titleKey(expectedTitle))return;
     return details;
@@ -2070,7 +2099,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     const terms=steamSearchTerms(name);
     const cleaned=cleanTitle(name);
     if(cleaned&&cleaned!==terms[0])terms.splice(1,0,cleaned);
-    let candidate;
+    let candidate,fromSteamGrid=false;
     for(const term of terms){
       if(!stillRelevant())return [];
       const result=await rpc('SearchSteamGames',{term});
@@ -2081,10 +2110,14 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(unique.length===1){candidate=unique[0];break;}
     }
     if(!stillRelevant())return [];
-    if(!candidate&&!steamOnly)candidate=await rpc('GetSteamGridDBSteamAppId',{term:terms[terms.length-1]});
+    if(!candidate&&!steamOnly){
+      candidate=await rpc('GetSteamGridDBSteamAppId',{term:terms[terms.length-1]});
+      if(candidate?.error)throw Error(candidate.error);
+      fromSteamGrid=!!candidate?.appid;
+    }
     if(candidate?.ambiguous&&stillRelevant())onAmbiguous?.();
     if(!candidate?.appid||!stillRelevant())return [];
-    const details=await confirmedSteamGame(candidate.appid,name);
+    const details=await confirmedSteamGame(candidate.appid,fromSteamGrid?undefined:name);
     return details?[details]:[];
   }
   let pendingLinkReload;
@@ -2123,9 +2156,13 @@ const PluginEntryPointMain = () => ({default: function start() {
     let claimed,toastId;try{
       const selected=viewedApp(),apps=window.appStore?.m_mapApps;if(!apps)return;
       let id=selected;
-      if(!id||id<0x80000000||linked(id)?.dont_link||linked(id)?.steam_appid||Date.now()<(autoLinkRetry.get(id)||0)){
+      if(!id||id<0x80000000||linked(id)?.dont_link||linked(id)?.steam_appid||finishedIgdbSteamCheck(linked(id))||Date.now()<(autoLinkRetry.get(id)||0)){
         if(priority)return;
-        const candidates=[...apps.values()].filter(a=>(Number(a?.appid)>>>0)>=0x80000000&&!linked(a.appid)?.dont_link&&Date.now()>=(backgroundRetry.get(Number(a.appid)>>>0)||0)&&!linked(a.appid)?.steam_appid&&Date.now()>=(autoLinkRetry.get(Number(a.appid)>>>0)||0));
+        const candidates=[...apps.values()].filter(a=>{
+          const candidateId=Number(a?.appid)>>>0,link=linked(candidateId);
+          return candidateId>=0x80000000&&!link?.dont_link&&!link?.steam_appid&&!finishedIgdbSteamCheck(link)&&
+            Date.now()>=(backgroundRetry.get(candidateId)||0)&&Date.now()>=(autoLinkRetry.get(candidateId)||0);
+        });
         if(!candidates.length)return;id=Number(candidates[autoLinkCursor++%candidates.length].appid)>>>0;
       }
       const app=apps.get(id)||apps.get(id|0),name=String(app?.display_name||'').trim(),wanted=titleKey(name);
@@ -2136,24 +2173,36 @@ const PluginEntryPointMain = () => ({default: function start() {
       const stillRelevant=()=>!stopped&&qolSettings.autoLink&&!manualLinkSearches.has(id)&&
         !linked(id)?.dont_link&&!linked(id)?.steam_appid&&String(app?.display_name||'').trim()===name&&
         (id!==selected||viewedApp()===id);
+      const igdbLink=linked(id),recheckIgdb=pendingIgdbSteamCheck(igdbLink),igdbId=Number(igdbLink?.igdb_id)||0;
       let matches=local,ambiguous=false;
       // A single owned Steam game can hide another game with the same title.
-      if(local.length===1||(!local.length&&id===selected)){
-        if(!matches.length&&linked(id)?.overrides?.description){fetchMedia(id,linked(id));return;}
+      if(local.length===1||(!local.length&&(id===selected||recheckIgdb))){
         if(id===selected)toastId='auto-link-'+id;
         const remote=await findSteamMatches(name,stillRelevant,()=>{ambiguous=true;});
         matches=local.concat(remote);
       }
       const unique=[...new Map(matches.map(item=>[Number(item.appid),item])).values()];
       if(!stillRelevant())return;
+      const markIgdbRecheck=async()=>{
+        if(!recheckIgdb)return;
+        const result=await rpc('MarkAutomaticSteamLinkCheck',{payload:JSON.stringify({
+          appid:id,igdb_id:igdbId,revision:igdbSteamCheckRevision
+        })});
+        if(!result?.ok)throw Error(result?.error||'Could not save the one-time Steam check.');
+        if(result.links)acceptLinks(result.links);
+      };
       const reportAmbiguity=()=>{
         ambiguousLinks.set(id,name);
         if(id===selected)showGlobalToast('auto-link-'+id,ambiguousLinkStatus,{duration:4000});
         toastId=undefined;
       };
-      if(ambiguous||unique.length>1)return reportAmbiguity();
+      if(ambiguous||unique.length>1){
+        await markIgdbRecheck();
+        return reportAmbiguity();
+      }
+      if(unique.length===0)await markIgdbRecheck();
       ambiguousLinks.delete(id);
-      if(unique.length===0&&id===selected&&!linked(id)?.overrides?.description){
+      if(unique.length===0&&id===selected&&!linked(id)?.overrides?.description&&!linked(id)?.igdb_id){
         toastId='auto-link-'+id;
         const found=await searchIgdb(name);
         if(found?.error){log('IGDB',found.error);autoLinkRetry.set(id,Date.now()+30000);return;}
