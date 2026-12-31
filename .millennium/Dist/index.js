@@ -552,9 +552,36 @@ const PluginEntryPointMain = () => ({default: function start() {
     return callBackend(api,method,args).then(value => {
       if (value && typeof value === 'object' && 'returnValue' in value) value = value.returnValue;
       if (typeof value === 'string') { try { value = JSON.parse(value); if (typeof value === 'string') value = JSON.parse(value); } catch {} }
+      if(method==='GetSteamGridDBSteamAppId'||method==='GetSteamGridDBArtwork'){
+        if(value?.pending&&value?.requestToken)return pollSteamGridDB(value.requestToken);
+      }
       return value;
     });
   };
+
+  async function pollSteamGridDB(token){
+    const deadline=Date.now()+45000;
+    let completed=false;
+    try{
+      while(!stopped&&Date.now()<deadline){
+        await new Promise(resolve=>setTimeout(resolve,250));
+        if(stopped)break;
+        const result=await rpc('PollSteamGridDB',{token});
+        if(!result?.pending){
+          completed=true;
+          return result;
+        }
+      }
+      return {error:'SteamGridDB request timed out.'};
+    }finally{
+      if(!completed){
+        const client=typeof Millennium!=='undefined'?Millennium:(window.Millennium||window.MILLENNIUM_API?.Millennium);
+        try{
+          await client?.callServerMethod(pluginName,'CancelSteamGridDB',{token});
+        }catch(error){log('SteamGridDB cancellation',error);}
+      }
+    }
+  }
 // ================================================================
 // END: PhalkLibrary / Runtime and shared caches
 // ================================================================
@@ -1434,8 +1461,9 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
 
   async function artworkResult(method, args) {
-    const deadline=Date.now()+30000;
-    const job = await artworkWithTimeout(rpc(method, args), method+' request');
+    const steamGrid=method==='GetSteamGridDBArtwork';
+    const deadline=Date.now()+(steamGrid?65000:30000);
+    const job = await artworkWithTimeout(rpc(method, args), method+' request',steamGrid?50000:15000);
     if(job?.ambiguous)return job;
     if (!job?.token) return;
     let result;
@@ -2475,6 +2503,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(overview)syncOverview?.(overview);
       component.forceUpdate();
     }
+
   }
   const retriedCommunityLoaders=new WeakSet();
   function retryCommunityData(id) {
@@ -5960,16 +5989,20 @@ function startStoreLibrary({
     const store=window.appStore;
     return store?.GetAppOverviewByAppID?.(id)||store?.m_mapApps?.get(id)||store?.m_mapApps?.get(id|0);
   }
+  function localDownloadData(overview){
+    if(!overview)return;
+    const selected=overview.GetPerClientData?.('selected');
+    const local=selected&&overview.BIsPerClientDataLocal?.(selected)?selected:overview.local_per_client_data;
+    const clients=Array.isArray(overview.per_client_data)?overview.per_client_data:[];
+    return local||clients.find(client=>overview.BIsPerClientDataLocal?.(client));
+  }
   function syncOverview(overview){
     const game=byId(overview?.appid);
     if(!game)return;
     const job=starting?.app_name===game.app_name?starting:
       lastJob?.app_name===game.app_name&&lastJob.stage!=='manifest'&&['running','paused'].includes(lastJob.state)?lastJob:null;
     if(!job&&game.installed===undefined)return;
-    const selected=overview.GetPerClientData?.('selected');
-    const local=selected&&overview.BIsPerClientDataLocal?.(selected)?selected:overview.local_per_client_data;
-    const clients=Array.isArray(overview.per_client_data)?overview.per_client_data:[];
-    const data=local||clients.find(client=>overview.BIsPerClientDataLocal?.(client));
+    const data=localDownloadData(overview);
     if(!data)return;
     const previous=overviewStatus.get(data);
     const owned=previous!==undefined&&previous===data.display_status;
@@ -6015,7 +6048,7 @@ function startStoreLibrary({
     const changed=[];
     for(const id of appIds.values()){
       const overview=overviewFor(id);
-      const data=overview?.local_per_client_data;
+      const data=localDownloadData(overview);
       const before=data&&[data.display_status,data.status_percentage,data.installed].join(':');
       syncOverview(overview);
       if(data&&before!==[data.display_status,data.status_percentage,data.installed].join(':'))changed.push(overview);
@@ -6471,6 +6504,7 @@ function startStoreLibrary({
         }catch(error){reportError(error);}
       }
     }
+
     refreshSteam();
     if(changed)window.PhalkNonSteamLibrary?.refreshPlayBar?.(appIds.get(name),syncOverview);
     if(changed&&job.action==='update'&&['done','error'].includes(job.state)){

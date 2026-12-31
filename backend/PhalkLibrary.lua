@@ -80,6 +80,12 @@ function M.poll(handle)
   return tonumber(code[0]) == 0, tonumber(code[0])
 end
 
+function M.abort(handle)
+  k.TerminateProcess(handle, 1)
+  k.WaitForSingleObject(handle, 250)
+  k.CloseHandle(handle)
+end
+
 function M.wait(handle, timeout)
   if k.WaitForSingleObject(handle, timeout) ~= 0 then
     k.TerminateProcess(handle, 1)
@@ -1286,6 +1292,74 @@ function GetSteamArtwork(payload)
 end
 
 local steamGridArtworkCache, steamGridGameCache = {}, {}
+local steamGridJobs = {}
+local steamGridProcesses = {}
+local steamGridDeadlines = {}
+
+local function cancelSteamGridJob(token)
+  local job = steamGridJobs[token]
+  if not job then return end
+  local active = steamGridProcesses[job]
+  if active then
+    require('phalk_process').abort(active.handle)
+    os.remove(active.path)
+    steamGridProcesses[job] = nil
+  end
+  steamGridJobs[token] = nil
+  steamGridDeadlines[token] = nil
+end
+
+local function expireSteamGridJobs()
+  local now = os.time()
+  for token, deadline in pairs(steamGridDeadlines) do
+    if now >= deadline then
+      cancelSteamGridJob(token)
+    end
+  end
+end
+
+function CancelSteamGridDB(token)
+  cancelSteamGridJob(token)
+  return '{}'
+end
+
+function ShutdownSteamGridDB()
+  for token in pairs(steamGridJobs) do
+    cancelSteamGridJob(token)
+  end
+end
+
+local function resumeSteamGridJob(token, job)
+  local ok, result = coroutine.resume(job)
+  if not ok then
+    cancelSteamGridJob(token)
+    log('SteamGridDB job failed: ' .. tostring(result))
+    return json.encode({error='SteamGridDB request failed'})
+  end
+  if coroutine.status(job) == 'dead' then
+    steamGridJobs[token] = nil
+    steamGridDeadlines[token] = nil
+    return result or '{}'
+  end
+  return json.encode({pending=true, requestToken=token})
+end
+
+local function startSteamGridJob(callback, argument)
+  expireSteamGridJobs()
+  artworkSequence = artworkSequence + 1
+  local token = 'sgdb-' .. os.time() .. '-' .. artworkSequence
+  local job = coroutine.create(function() return callback(argument) end)
+  steamGridJobs[token] = job
+  steamGridDeadlines[token] = os.time() + 60
+  return resumeSteamGridJob(token, job)
+end
+
+function PollSteamGridDB(token)
+  expireSteamGridJobs()
+  local job = steamGridJobs[token]
+  if not job then return '{}' end
+  return resumeSteamGridJob(token, job)
+end
 local function steamGridNormalize(value)
   value = tostring(value or ''):lower():gsub('%(tm%)', ' '):gsub('%(r%)', ' ')
   value = value:gsub('[^%w]+', ' '):gsub('%s+', ' ')
@@ -1334,7 +1408,16 @@ local function steamGridRequest(method, url, body, referer)
     args[#args+1] = body
   end
   local handle = process.spawn(curl, args, path)
-  local success = handle and process.wait(handle, 9000)
+  local success
+  if handle then
+    local job = coroutine.running()
+    steamGridProcesses[job] = {handle=handle,path=path}
+    repeat
+      success = process.poll(handle)
+      if success == nil then coroutine.yield() end
+    until success ~= nil
+    steamGridProcesses[job] = nil
+  end
   local raw = success and require('phalk_store').readTail(path, 2097153)
   os.remove(path)
   if not raw or #raw > 2097152 or not raw:match('^%s*{.*}%s*$') then
@@ -1414,7 +1497,7 @@ local function steamGridResolveGame(name, preferNewest, exactYear)
 end
 
 -- SteamGridDB can supply a candidate, but only Steam can confirm its type and title.
-function GetSteamGridDBSteamAppId(term)
+local function resolveSteamGridDBSteamAppId(term)
   if type(term) ~= 'string' or #term < 2 or #term > 200 then return '{}' end
   local gameId, ambiguous, failed = steamGridResolveGame(term)
   if failed then return json.encode({error='SteamGridDB search failed'}) end
@@ -1432,7 +1515,11 @@ function GetSteamGridDBSteamAppId(term)
   return json.encode({appid=id})
 end
 
-function GetSteamGridDBArtwork(payload)
+function GetSteamGridDBSteamAppId(term)
+  return startSteamGridJob(resolveSteamGridDBSteamAppId, term)
+end
+
+local function resolveSteamGridDBArtwork(payload)
   local ok, request = pcall(json.decode, tostring(payload or ''))
   request = ok and type(request) == 'table' and request or nil
   local name = request and request.name
@@ -1488,6 +1575,10 @@ function GetSteamGridDBArtwork(payload)
     end
   end
   return '{}'
+end
+
+function GetSteamGridDBArtwork(payload)
+  return startSteamGridJob(resolveSteamGridDBArtwork, payload)
 end
 
 function PollSteamArtwork(token)
@@ -1902,9 +1993,36 @@ const PluginEntryPointMain = () => ({default: function start() {
     return callBackend(api,method,args).then(value => {
       if (value && typeof value === 'object' && 'returnValue' in value) value = value.returnValue;
       if (typeof value === 'string') { try { value = JSON.parse(value); if (typeof value === 'string') value = JSON.parse(value); } catch {} }
+      if(method==='GetSteamGridDBSteamAppId'||method==='GetSteamGridDBArtwork'){
+        if(value?.pending&&value?.requestToken)return pollSteamGridDB(value.requestToken);
+      }
       return value;
     });
   };
+
+  async function pollSteamGridDB(token){
+    const deadline=Date.now()+45000;
+    let completed=false;
+    try{
+      while(!stopped&&Date.now()<deadline){
+        await new Promise(resolve=>setTimeout(resolve,250));
+        if(stopped)break;
+        const result=await rpc('PollSteamGridDB',{token});
+        if(!result?.pending){
+          completed=true;
+          return result;
+        }
+      }
+      return {error:'SteamGridDB request timed out.'};
+    }finally{
+      if(!completed){
+        const client=typeof Millennium!=='undefined'?Millennium:(window.Millennium||window.MILLENNIUM_API?.Millennium);
+        try{
+          await client?.callServerMethod(pluginName,'CancelSteamGridDB',{token});
+        }catch(error){log('SteamGridDB cancellation',error);}
+      }
+    }
+  }
   const shortcutClassificationPatches=new Map();
   const shortcutNativeMethods=new Map(), shortcutIdentityDepth=new WeakMap();
   const isShortcutApp=app=>(Number(app?.appid)>>>0)>=0x80000000;
@@ -2536,8 +2654,9 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
 
   async function artworkResult(method, args) {
-    const deadline=Date.now()+30000;
-    const job = await artworkWithTimeout(rpc(method, args), method+' request');
+    const steamGrid=method==='GetSteamGridDBArtwork';
+    const deadline=Date.now()+(steamGrid?65000:30000);
+    const job = await artworkWithTimeout(rpc(method, args), method+' request',steamGrid?50000:15000);
     if(job?.ambiguous)return job;
     if (!job?.token) return;
     let result;
@@ -3563,6 +3682,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(overview)syncOverview?.(overview);
       component.forceUpdate();
     }
+
   }
   const retriedCommunityLoaders=new WeakSet();
   function retryCommunityData(id) {
@@ -5524,16 +5644,20 @@ function startStoreLibrary({
     const store=window.appStore;
     return store?.GetAppOverviewByAppID?.(id)||store?.m_mapApps?.get(id)||store?.m_mapApps?.get(id|0);
   }
+  function localDownloadData(overview){
+    if(!overview)return;
+    const selected=overview.GetPerClientData?.('selected');
+    const local=selected&&overview.BIsPerClientDataLocal?.(selected)?selected:overview.local_per_client_data;
+    const clients=Array.isArray(overview.per_client_data)?overview.per_client_data:[];
+    return local||clients.find(client=>overview.BIsPerClientDataLocal?.(client));
+  }
   function syncOverview(overview){
     const game=byId(overview?.appid);
     if(!game)return;
     const job=starting?.app_name===game.app_name?starting:
       lastJob?.app_name===game.app_name&&lastJob.stage!=='manifest'&&['running','paused'].includes(lastJob.state)?lastJob:null;
     if(!job&&game.installed===undefined)return;
-    const selected=overview.GetPerClientData?.('selected');
-    const local=selected&&overview.BIsPerClientDataLocal?.(selected)?selected:overview.local_per_client_data;
-    const clients=Array.isArray(overview.per_client_data)?overview.per_client_data:[];
-    const data=local||clients.find(client=>overview.BIsPerClientDataLocal?.(client));
+    const data=localDownloadData(overview);
     if(!data)return;
     const previous=overviewStatus.get(data);
     const owned=previous!==undefined&&previous===data.display_status;
@@ -5579,7 +5703,7 @@ function startStoreLibrary({
     const changed=[];
     for(const id of appIds.values()){
       const overview=overviewFor(id);
-      const data=overview?.local_per_client_data;
+      const data=localDownloadData(overview);
       const before=data&&[data.display_status,data.status_percentage,data.installed].join(':');
       syncOverview(overview);
       if(data&&before!==[data.display_status,data.status_percentage,data.installed].join(':'))changed.push(overview);
@@ -6035,6 +6159,7 @@ function startStoreLibrary({
         }catch(error){reportError(error);}
       }
     }
+
     refreshSteam();
     if(changed)window.PhalkNonSteamLibrary?.refreshPlayBar?.(appIds.get(name),syncOverview);
     if(changed&&job.action==='update'&&['done','error'].includes(job.state)){

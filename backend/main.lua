@@ -18,6 +18,7 @@ return {
   on_load = function() millennium.ready() end,
   on_frontend_loaded = function() end,
   on_unload = function()
+    ShutdownSteamGridDB()
     music.shutdown()
     if gogLoaded and type(gogLibrary) == 'table' then gogLibrary.shutdown() end
     if epicGamesModule then epicGamesModule.shutdown() end

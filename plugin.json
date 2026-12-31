@@ -2,7 +2,7 @@
   "name": "PhalkNonSteamLibrary",
   "common_name": "Phalk Non-Steam Library",
   "author": "Phalk",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "description": "Bring non-Steam games into your Steam library with achievements, metadata, playtime and more.",
   "useBackend": true,
   "backendType": "lua"
