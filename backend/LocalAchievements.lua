@@ -1363,18 +1363,6 @@ local frontend = [==========[
       if(candidate>0&&candidate<0x80000000&&steamManualChecks.get(candidate)?.value===true&&
           (localTemplates.has(candidate)||rows.get(candidate)?.source==='phalk-local'||rows.get(candidate)?.source==='local-progress')&&
           (force||changed||now>=(scanDue.get(selected)||0)))batch.push(selected);
-      let hydrated=false;
-      if(!batch.length&&targetId===undefined){
-        const eligible=[];
-        for(const [key,app] of apps){const id=Number(app?.appid??key)>>>0;if(id>=0x80000000)eligible.push(String(id));}
-        eligible.sort((a,b)=>a.localeCompare(b));
-        if(eligible.length)for(let n=0;n<Math.min(eligible.length,12)&&batch.length<3;n++){
-          const id=eligible[cursor%eligible.length];cursor=(cursor+1)%eligible.length;
-          hydrated=restoreRow(Number(id))||hydrated;
-          if(!running.has(Number(id))&&(force||now>=(scanDue.get(id)||0)))batch.push(id);
-        }
-      }
-      if(hydrated){clearTimeout(nativeTimer);updateNative();publishLibraryData();}
       if(!batch.length){delay=2000;return;}
       attemptedBatch=batch;attemptedAccount=user;const started=Date.now();
       const data=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:batch,includeInstalled:true,force:force===true||changed&&batch.includes(selected),focused:changed&&batch.includes(selected),running:running.has(candidate)&&batch.includes(selected)})});

@@ -80,6 +80,15 @@ function M.poll(handle)
   return tonumber(code[0]) == 0, tonumber(code[0])
 end
 
+function M.wait(handle, timeout)
+  if k.WaitForSingleObject(handle, timeout) ~= 0 then
+    k.TerminateProcess(handle, 1)
+    k.CloseHandle(handle)
+    return false
+  end
+  return M.poll(handle)
+end
+
 -- Keep all downloader workers suspended together; preserve handles until resume.
 ffi.cdef[[
 unsigned long GetProcessId(void*);
@@ -905,7 +914,13 @@ end
 function M.set(req)
   local shortcut=valid_id(req.appid,true);if not shortcut then return {error='Invalid shortcut'} end
   local data=M.library();if data.error then return {error=data.error} end;local id=key(shortcut)
-  if req.remove==true then data.links[id]=nil else
+  if req.remove==true then
+    local prior=data.links[id]
+    data.links[id]=nil
+    if prior and (prior.dont_link or prior.dont_play_music) then
+      data.links[id]={name='',overrides={},dont_link=prior.dont_link==true,dont_play_music=prior.dont_play_music==true}
+    end
+  else
     local native=valid_id(req.steam_appid,false)
     if req.steam_appid~=nil and tostring(req.steam_appid)~='' and not native then return {error='Enter a valid Steam AppID'} end
     local overrides={}; for _,field in ipairs({'name','description','developers','publishers','release_date'}) do
@@ -936,7 +951,7 @@ function M.set_auto(req)
 end
 function M.mark_steam_recheck(req)
   local shortcut=valid_id(req.appid,true);local game=tonumber(req.igdb_id)
-  if not shortcut or not game or game<1 or game~=math.floor(game) or req.revision~='igdb-steam-once-1' then
+  if not shortcut or not game or game<1 or game~=math.floor(game) or req.revision~='igdb-steam-once-2' then
     return {error='Invalid automatic Steam check'}
   end
   local data=M.get();if data.error then return {error=data.error} end
@@ -1303,54 +1318,66 @@ local function steamGridSimilarity(left, right)
   return math.max(edit, overlap * 0.88)
 end
 
-local function steamGridRequest(http, method, url, body, referer)
-  local headers = {Accept = 'application/json', Referer = referer or 'https://www.steamgriddb.com/'}
-  local options = {method = method, timeout = 12, user_agent = 'PhalkLibrary', headers = headers}
-  local fn
-  if method == 'GET' then fn = http.get or http.request
-  else
-    fn = http.request or http.post
-    headers['Content-Type'] = 'application/json'
-    options.data = body
+local function steamGridRequest(method, url, body, referer)
+  local config, process = require('phalk_config'), require('phalk_process')
+  config.ensure()
+  artworkSequence = artworkSequence + 1
+  local path = config.path('sgdb-' .. os.time() .. '-' .. artworkSequence .. '.tmp')
+  local curl = fs.join(os.getenv('SystemRoot') or 'C:\\Windows','System32','curl.exe')
+  local args = {'-q','--fail','--silent','--max-time','8','--max-filesize','2097152',
+    '--user-agent','PhalkLibrary','--referer',referer or 'https://www.steamgriddb.com/',
+    '--header','Accept: application/json',url}
+  if method == 'POST' then
+    args[#args+1] = '--header'
+    args[#args+1] = 'Content-Type: application/json'
+    args[#args+1] = '--data-binary'
+    args[#args+1] = body
   end
-  if type(fn) ~= 'function' then return nil end
-  local ok, response = pcall(fn, url, options)
-  if not ok or type(response) ~= 'table' or tonumber(response.status) ~= 200 or
-      type(response.body) ~= 'string' or #response.body > 2 * 1024 * 1024 then
-    log('SteamGridDB ' .. method .. ' failed: HTTP ' .. tostring(type(response) == 'table' and response.status or 'unavailable'))
+  local handle = process.spawn(curl, args, path)
+  local success = handle and process.wait(handle, 9000)
+  local raw = success and require('phalk_store').readTail(path, 2097153)
+  os.remove(path)
+  if not raw or #raw > 2097152 or not raw:match('^%s*{.*}%s*$') then
+    log('SteamGridDB ' .. method .. ' failed or returned invalid data')
     return nil
   end
-  local parsed, data = pcall(json.decode, response.body)
+  local parsed, data = pcall(json.decode, raw)
   return parsed and type(data) == 'table' and data or nil
 end
 
-local function steamGridAssets(http, gameId, assetType, dimension)
+local function steamGridAssets(gameId, assetType, dimension)
   local data = {
     styles = {'all'}, dimensions = {dimension}, type = {'static'}, order = 'score_desc',
     game_id = {gameId}, asset_type = assetType, page = 0, limit = 12,
   }
-  local result = steamGridRequest(http, 'POST', 'https://www.steamgriddb.com/api/public/search/assets',
+  local result = steamGridRequest('POST', 'https://www.steamgriddb.com/api/public/search/assets',
     json.encode(data), 'https://www.steamgriddb.com/search/' .. assetType .. 's')
   if result and result.success and type(result.data) == 'table' and type(result.data.assets) == 'table' then
     return result.data
   end
 end
 
-local function steamGridResolveGame(http, name, preferNewest)
+local function steamGridResolveGame(name, preferNewest, exactYear)
   local normalized = steamGridNormalize(name)
   if normalized == '' then return nil end
-  local cacheKey = normalized .. (preferNewest and ':newest' or ':unique')
+  local cacheKey = normalized .. (exactYear and ':year:' .. exactYear or preferNewest and ':newest' or ':unique')
   local cached = steamGridGameCache[cacheKey]
   if cached and os.time() - cached.at < 7 * 86400 then return cached.id end
   local encoded = require('phalk_config').encode(name)
-  local result = steamGridRequest(http, 'GET', 'https://www.steamgriddb.com/api/public/search/autocomplete?term=' .. encoded)
+  local result = steamGridRequest('GET', 'https://www.steamgriddb.com/api/public/search/autocomplete?term=' .. encoded)
   if not result or result.success ~= true or type(result.data) ~= 'table' then return nil, nil, true end
   local candidates, seen = {}, {}
   for _, game in ipairs(result.data) do
     if type(game) == 'table' and tonumber(game.id) and not seen[tonumber(game.id)] then
       seen[tonumber(game.id)] = true
       local score = steamGridSimilarity(name, game.name)
-      if score >= 0.95 then candidates[#candidates + 1] = {
+      local matches = score >= 0.95
+      if exactYear then
+        local released = tonumber(game.release_date)
+        matches = score == 1 and released and released > 0 and released < 4294967296
+          and os.date('!%Y', math.floor(released)) == exactYear
+      end
+      if matches then candidates[#candidates + 1] = {
         id = tonumber(game.id), name = game.name, score = score,
         released = tonumber(game.release_date) or 0, game = game,
       } end
@@ -1389,13 +1416,11 @@ end
 -- SteamGridDB can supply a candidate, but only Steam can confirm its type and title.
 function GetSteamGridDBSteamAppId(term)
   if type(term) ~= 'string' or #term < 2 or #term > 200 then return '{}' end
-  local loaded, http = pcall(require, 'http')
-  if not loaded then return json.encode({error='SteamGridDB HTTP service is unavailable'}) end
-  local gameId, ambiguous, failed = steamGridResolveGame(http, term)
+  local gameId, ambiguous, failed = steamGridResolveGame(term)
   if failed then return json.encode({error='SteamGridDB search failed'}) end
   if ambiguous then return json.encode({ambiguous=true}) end
   if not gameId then return '{}' end
-  local result = steamGridRequest(http, 'GET', 'https://www.steamgriddb.com/api/public/game/' .. gameId)
+  local result = steamGridRequest('GET', 'https://www.steamgriddb.com/api/public/game/' .. gameId)
   if not result or result.success ~= true or type(result.data) ~= 'table' then
     return json.encode({error='SteamGridDB game details are unavailable'})
   end
@@ -1417,20 +1442,26 @@ function GetSteamGridDBArtwork(payload)
   if not ({grid = true, hero = true, logo = true, icon = true})[assetType] then return '{}' end
   if dimension ~= 'all' and dimension ~= '600x900' and dimension ~= '920x430' then return '{}' end
   local cacheKey = steamGridNormalize(name) .. ':' .. assetType .. ':' .. dimension
+  if request.unlinked == true then cacheKey = cacheKey .. ':unlinked' end
   local cached = steamGridArtworkCache[cacheKey]
   if cached and os.time() - cached.at < 7 * 86400 then return downloadArtwork(cached.url, 'steamgriddb-' .. assetType) end
-  local loaded, http = pcall(require, 'http')
-  if not loaded then return '{}' end
-  local gameId, ambiguous = steamGridResolveGame(http, name, true)
+  local gameId, ambiguous = steamGridResolveGame(name, request.unlinked ~= true)
+  if not gameId and not ambiguous and request.unlinked == true then
+    local title, year = name:match('^(.-)%s*%((%d%d%d%d)%)%s*$')
+    if title and #title >= 2 then
+      gameId, ambiguous = steamGridResolveGame(title, false, year)
+      if not gameId and not ambiguous then return '{}' end
+    end
+  end
   if not gameId and not ambiguous and name ~= steamGridNormalize(name) then
-    gameId, ambiguous = steamGridResolveGame(http, steamGridNormalize(name), true)
+    gameId, ambiguous = steamGridResolveGame(steamGridNormalize(name), request.unlinked ~= true)
   end
   if ambiguous then return json.encode({ambiguous=true}) end
   if not gameId then
     log('SteamGridDB: no unique match for ' .. name:gsub('[%c]', ' '))
     return '{}'
   end
-  local page = steamGridAssets(http, gameId, assetType, dimension)
+  local page = steamGridAssets(gameId, assetType, dimension)
   local assets = page and page.assets
   if type(assets) ~= 'table' or #assets == 0 then
     log('SteamGridDB: no ' .. assetType .. ' assets for ' .. gameId .. ' (' .. dimension .. ')')
@@ -1608,7 +1639,7 @@ const pluginName = 'PhalkNonSteamLibrary';
 (window.PLUGIN_LIST ||= {})[pluginName] ||= {};
 const PluginEntryPointMain = () => ({default: function start() {
   window.PhalkNonSteamLibrary?.onDismount?.();
-  let stopped = false, scanTimer, nativeTimer, busy = false, cursor = 0, account, webpack;
+  let stopped = false, scanTimer, nativeTimer, busy = false, account, webpack;
   const globalToastState=window.__PhalkGlobalToasts ||= {items:new Map(),node:null,doc:null};
   function renderGlobalToasts(){
     const mode=window.SteamUIStore?.MainInstanceUIMode;
@@ -1632,11 +1663,10 @@ const PluginEntryPointMain = () => ({default: function start() {
     globalToastState.items.set(id,item);renderGlobalToasts();
   }
   window.PhalkGlobalToast={show:showGlobalToast,clear:id=>showGlobalToast(id,'')};
-  let clientScanAt=0, linkTimer, autoLinkTimer, currentLink, linkBusy=false;
+  let clientScanAt=0, linkTimer, currentLink, linkBusy=false;
   let panelTimer, lastSelection, linksReady=false, priorityPending=false;
   const autoInflight=new Map(), metadataInflight=new Map(), mediaInflight=new Map(), mediaRetry=new Map();
   const cachedLinksKey='PhalkLocalAchievements.links.v3';
-  const backgroundRetry=new Map();
   const itemsOf=result=>Array.isArray(result?.items)?result.items:Object.values(result?.items || {});
   function matchIgdb(result,name){
     const wanted=titleKey(name);
@@ -1912,6 +1942,51 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
 
   let restoreShortcutLogo;
+  const logoPositions=new Map();
+  const pendingLogoRefresh=new Set();
+  function refreshFocusedLogo(id){
+    if(stopped||viewedApp()!==id||pendingLogoRefresh.has(id))return;
+    pendingLogoRefresh.add(id);
+    queueMicrotask(()=>{
+      pendingLogoRefresh.delete(id);
+      if(stopped||viewedApp()!==id)return;
+      for(const fiber of steamDataFibers()){
+        const header=fiber.stateNode;
+        if(typeof header?.FetchCustomLogoPosition!=='function'||typeof header.forceUpdate!=='function'||
+            (Number(header.props?.overview?.appid)>>>0)!==id||header.state?.bEditMode)continue;
+        header.forceUpdate();
+      }
+    });
+  }
+  function linkedLogoPosition(store,overview){
+    const id=Number(overview.appid)>>>0,native=Number(linked(id)?.steam_appid);
+    if(!native||store.GetCustomLogoPosition?.(overview))return;
+    if(logoPositions.has(native))return logoPositions.get(native);
+    const key='PhalkNonSteamLibrary.logoPosition.v2.'+native;
+    const saved=cacheRead(key);
+    if(saved&&Date.now()-saved.at<7*86400000){
+      logoPositions.set(native,saved.position);
+      return saved.position;
+    }
+    function remember(details){
+      const position=details?.libraryAssets?.logoPosition;
+      const valid=position&&['UpperLeft','UpperCenter','CenterCenter','BottomLeft','BottomCenter'].includes(position.pinnedPosition)&&
+        [position.nWidthPct,position.nHeightPct].every(value=>value>0&&value<=100);
+      const result=valid?{...position}:undefined;
+      logoPositions.set(native,result);
+      if(details)cacheWrite(key,{at:Date.now(),position:result});
+      return result;
+    }
+    const details=store.GetAppDetails?.(native);
+    if(details)return remember(details);
+    if(viewedApp()===id&&store.RequestAppDetails){
+      logoPositions.set(native,undefined);
+      Promise.resolve(store.RequestAppDetails(native)).then(data=>{
+        if(!stopped&&remember(data)&&Number(linked(id)?.steam_appid)===native)
+          refreshFocusedLogo(id);
+      }).catch(error=>log('Steam logo position',error));
+    }
+  }
   function installShortcutLogoPosition() {
     const store = window.appDetailsStore;
     const original = store?.GetLogoImages;
@@ -1920,9 +1995,9 @@ const PluginEntryPointMain = () => ({default: function start() {
       const images = original.call(this, overview, ...args);
       // Steam uses undefined for default positioning and null to hide the logo.
       // Our shortcut classification bypasses its conversion from null to undefined.
-      if (isShortcutApp(overview) && images?.logoPosition === null &&
+      if (isShortcutApp(overview) && images?.logoPosition == null &&
           images.rgLogoImages?.length && (customArtworkMask(overview) & 4)) {
-        return {...images, logoPosition: undefined};
+        return {...images, logoPosition: linkedLogoPosition(store,overview)};
       }
       return images;
     }
@@ -2069,9 +2144,9 @@ const PluginEntryPointMain = () => ({default: function start() {
   function infoFromLink(link,details={}){const o=link.overrides||{},split=x=>String(x||'').split(',').map(s=>s.trim()).filter(Boolean);return {name:o.name||details?.name||link.name||'',description:o.description||String(details?.description||'').replace(/<[^>]*>/g,' '),developers:o.developers?split(o.developers):Array.isArray(details?.developers)?details.developers:split(details?.developers),publishers:o.publishers?split(o.publishers):Array.isArray(details?.publishers)?details.publishers:split(details?.publishers),release_date:o.release_date||details?.release_date||''};}
   function immediateInfo(id){const link=linked(id);if(!link)return;const old=metadata.get(id);if(old)return old;const info=infoFromLink(link);if(!link.steam_appid||info.description){metadata.set(id,info);return info;}}
   const linked=id=>steamLinks[String(Number(id)>>>0)];
-  const autoLinkRetry=new Map(),ambiguousLinks=new Map();let autoLinkCursor=0;
+  const autoLinkRetry=new Map(),ambiguousLinks=new Map();
   // Recheck each existing IGDB-only link once after this migration is installed.
-  const igdbSteamCheckRevision='igdb-steam-once-1';
+  const igdbSteamCheckRevision='igdb-steam-once-2';
   const pendingIgdbSteamCheck=link=>!!link?.igdb_id&&!link?.steam_appid&&link?.steam_check_revision!==igdbSteamCheckRevision;
   const finishedIgdbSteamCheck=link=>!!link?.igdb_id&&link?.steam_check_revision===igdbSteamCheckRevision;
   const ambiguousLinkStatus='Could not link automatically because multiple games have the same name.';
@@ -2086,6 +2161,23 @@ const PluginEntryPointMain = () => ({default: function start() {
   // Shorter queries only find candidates. Automatic links must match the entire title.
   function titleKey(name){
     return cleanTitle(name).toLowerCase().replace(/ /g,'');
+  }
+  function steamEditionTitle(name){
+    return cleanTitle(name).replace(/\b(game of the year|goty) edition$/i,'$1');
+  }
+  function steamMatchKey(name){
+    const title=String(name||'').trim().normalize('NFKC');
+    const prefix=title.match(/^([a-z0-9]{2,8})\s*:\s*(.+)$/i);
+    if(prefix){
+      const words=cleanTitle(prefix[2]).split(' ');
+      const initials=words.map(word=>word[0]).join('').toLowerCase();
+      if(initials===prefix[1].toLowerCase())return titleKey(steamEditionTitle(prefix[2]));
+    }
+    return titleKey(steamEditionTitle(title));
+  }
+  function anniversaryBase(name){
+    const match=String(name).trim().match(/^(.+?)\s*(?:[:-]|[\u2010-\u2015])\s*\d+\s+year celebration$/i);
+    return match?.[1].trim();
   }
   function releaseYear(game){
     return String(game?.release_date||'').match(/\b\d{4}\b/)?.[0];
@@ -2113,37 +2205,42 @@ const PluginEntryPointMain = () => ({default: function start() {
     const details=await rpc('SteamGameDetails',{appid:String(appid)});
     if(details?.error)throw Error(details.error);
     if(details?.type!=='game')return;
-    if(expectedTitle&&titleKey(details.name)!==titleKey(expectedTitle))return;
+    if(expectedTitle&&steamMatchKey(details.name)!==steamMatchKey(expectedTitle))return;
     return details;
   }
   async function findSteamMatches(name,stillRelevant,onAmbiguous,steamOnly=false){
-    const wanted=titleKey(name);
+    const wanted=steamMatchKey(name);
     if(!wanted)return [];
     const {fullTitles,queries}=steamSearchTerms(name);
-    let candidate,fromSteamGrid=false;
+    const anniversary=anniversaryBase(name);
+    const edition=steamEditionTitle(name);
+    if(!queries.includes(edition))queries.push(edition);
+    let candidate,expectedTitle=name;
     for(const term of queries){
       if(!stillRelevant())return [];
       const result=await rpc('SearchSteamGames',{term});
       if(result?.error)throw Error(result.error);
-      const matches=itemsOf(result).filter(item=>titleKey(item.name)===wanted);
+      const matches=itemsOf(result).filter(item=>steamMatchKey(item.name)===wanted);
       const unique=[...new Map(matches.map(item=>[item.appid,item])).values()];
       if(unique.length>1)return unique;
       if(unique.length===1){candidate=unique[0];break;}
     }
     if(!stillRelevant())return [];
     if(!candidate&&!steamOnly){
-      // SteamGridDB matches against the query itself. Never drop the subtitle.
-      for(const term of fullTitles){
+      // Only a recognized anniversary label permits a separate base-title lookup.
+      for(const term of anniversary?[...fullTitles,anniversary]:fullTitles){
         if(!stillRelevant())return [];
         candidate=await rpc('GetSteamGridDBSteamAppId',{term});
         if(candidate?.error)throw Error(candidate.error);
-        if(candidate?.appid||candidate?.ambiguous)break;
+        if(candidate?.appid||candidate?.ambiguous){
+          expectedTitle=term===anniversary?anniversary:undefined;
+          break;
+        }
       }
-      fromSteamGrid=!!candidate?.appid;
     }
     if(candidate?.ambiguous&&stillRelevant())onAmbiguous?.();
     if(!candidate?.appid||!stillRelevant())return [];
-    const details=await confirmedSteamGame(candidate.appid,fromSteamGrid?undefined:name);
+    const details=await confirmedSteamGame(candidate.appid,expectedTitle);
     return details?[details]:[];
   }
   let pendingLinkReload;
@@ -2165,6 +2262,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     }
     if(stopped||(viewedApp()!==id&&lastSelection!==id))return;
     const native=officialApp(id);
+    if(native!==previous)refreshFocusedLogo(id);
     clearLinkReload();
     const link=linked(id);
     pendingLinkReload=native&&native!==previous&&!link?.igdb_id&&!link?.dont_link?{id,native}:undefined;
@@ -2176,34 +2274,26 @@ const PluginEntryPointMain = () => ({default: function start() {
       Promise.resolve(metadataInflight.get(id)).then(()=>reloadLinkedPage(pending));
     }
   }
-  async function autoLinkViewed(priority=false){
-    clearTimeout(autoLinkTimer);
+  async function autoLinkViewed(){
     if(stopped||!qolSettings.autoLink)return;
     let claimed,toastId;try{
-      const selected=viewedApp(),apps=window.appStore?.m_mapApps;if(!apps)return;
-      let id=selected;
+      const id=viewedApp(),apps=window.appStore?.m_mapApps;if(!apps)return;
       if(!id||id<0x80000000||linked(id)?.dont_link||linked(id)?.steam_appid||finishedIgdbSteamCheck(linked(id))||Date.now()<(autoLinkRetry.get(id)||0)){
-        if(priority)return;
-        const candidates=[...apps.values()].filter(a=>{
-          const candidateId=Number(a?.appid)>>>0,link=linked(candidateId);
-          return candidateId>=0x80000000&&!link?.dont_link&&!link?.steam_appid&&!finishedIgdbSteamCheck(link)&&
-            Date.now()>=(backgroundRetry.get(candidateId)||0)&&Date.now()>=(autoLinkRetry.get(candidateId)||0);
-        });
-        if(!candidates.length)return;id=Number(candidates[autoLinkCursor++%candidates.length].appid)>>>0;
+        return;
       }
-      const app=apps.get(id)||apps.get(id|0),name=String(app?.display_name||'').trim(),wanted=titleKey(name);
+      const app=apps.get(id)||apps.get(id|0),name=String(app?.display_name||'').trim(),wanted=steamMatchKey(name);
       if(wanted.length<2||autoInflight.has(id))return;autoInflight.set(id,true);claimed=id;
-      (id===selected?autoLinkRetry:backgroundRetry).set(id,Date.now()+300000);
+      autoLinkRetry.set(id,Date.now()+300000);
       const local=[];
-      for(const [key,value] of apps){const native=Number(value?.appid??key)>>>0;if(native>0&&native<0x80000000&&titleKey(value?.display_name)===wanted)local.push({appid:native,name:value.display_name});}
+      for(const [key,value] of apps){const native=Number(value?.appid??key)>>>0;if(native>0&&native<0x80000000&&steamMatchKey(value?.display_name)===wanted)local.push({appid:native,name:value.display_name});}
       const stillRelevant=()=>!stopped&&qolSettings.autoLink&&!manualLinkSearches.has(id)&&
         !linked(id)?.dont_link&&!linked(id)?.steam_appid&&String(app?.display_name||'').trim()===name&&
-        (id!==selected||viewedApp()===id);
+        viewedApp()===id;
       const igdbLink=linked(id),recheckIgdb=pendingIgdbSteamCheck(igdbLink),igdbId=Number(igdbLink?.igdb_id)||0;
       let matches=local,ambiguous=false;
       // A single owned Steam game can hide another game with the same title.
-      if(local.length===1||(!local.length&&(id===selected||recheckIgdb))){
-        if(id===selected)toastId='auto-link-'+id;
+      if(local.length<=1){
+        toastId='auto-link-'+id;
         const remote=await findSteamMatches(name,stillRelevant,()=>{ambiguous=true;});
         matches=local.concat(remote);
       }
@@ -2219,7 +2309,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       };
       const reportAmbiguity=()=>{
         ambiguousLinks.set(id,name);
-        if(id===selected)showGlobalToast('auto-link-'+id,ambiguousLinkStatus,{duration:4000});
+        showGlobalToast('auto-link-'+id,ambiguousLinkStatus,{duration:4000});
         toastId=undefined;
       };
       if(ambiguous||unique.length>1){
@@ -2228,7 +2318,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       }
       if(unique.length===0)await markIgdbRecheck();
       ambiguousLinks.delete(id);
-      if(unique.length===0&&id===selected&&!linked(id)?.overrides?.description&&!linked(id)?.igdb_id){
+      if(unique.length===0&&!linked(id)?.overrides?.description&&!linked(id)?.igdb_id){
         toastId='auto-link-'+id;
         const found=await searchIgdb(name);
         if(found?.error){log('IGDB',found.error);autoLinkRetry.set(id,Date.now()+30000);return;}
@@ -2258,8 +2348,6 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(toastId)showGlobalToast(toastId,'');
       if(claimed!==undefined)autoInflight.delete(claimed);
       if(!stopped){
-        clearTimeout(autoLinkTimer);
-        autoLinkTimer=setTimeout(autoLinkViewed,2000);
         if(claimed!==undefined&&viewedApp()===claimed&&linked(claimed))refreshViewedMetadata();
       }
     }
@@ -2282,7 +2370,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     const link=linked(id);
     const title=String(app.display_name||'').trim();
     const artworkKey=artworkCacheKey(id,app,link);
-    const current = () => !stopped && (manual||artworkFocus===id&&artworkTarget()===id) &&
+    const current = () => !stopped && (manual||artworkFocus===id&&viewedApp()===id) &&
       accountId()===account && artworkCacheKey(id,app,linked(id))===artworkKey &&
       (link?.steam_appid||link?.igdb_id||ambiguousLinks.get(id)!==title);
     if(!current())return;
@@ -2322,7 +2410,10 @@ const PluginEntryPointMain = () => ({default: function start() {
     let ambiguous=false,skipFallback=false;
     if(slots.length&&!native&&!link?.igdb_id){
       artworkProgress('Searching Steam artwork');
-      const matches=await findSteamMatches(title,current,()=>{ambiguous=true;});
+      const matches=await findSteamMatches(title,current,()=>{ambiguous=true;}).catch(error=>{
+        log('Steam artwork lookup',error);
+        return [];
+      });
       if(!current()||ambiguous||matches.length>1){finishedNormally=false;return;}
       if(matches.length===1&&!link?.dont_link)native=Number(matches[0].appid);
     }
@@ -2355,7 +2446,7 @@ const PluginEntryPointMain = () => ({default: function start() {
           if (assetType&&!link?.igdb_id) {
             artworkProgress('Downloading SteamGridDB artwork');
             image = await artworkResult('GetSteamGridDBArtwork', {payload: JSON.stringify({
-              name: artworkName, asset_type: assetType, dimension
+              name: artworkName, asset_type: assetType, dimension, unlinked:!native&&!link?.igdb_id
             })}).catch(error=>{
               log('SteamGridDB artwork',error);
               return null;
@@ -2393,6 +2484,7 @@ const PluginEntryPointMain = () => ({default: function start() {
           if(result!==false){
             updated++;
             occupied |= 1 << slot;
+            if(slot===2)refreshFocusedLogo(id);
             artworkKnownMasks.set(artworkKey, occupied);
             await rpc('ReportArtwork', {message: id + ' slot ' + slot + ' submitted'});
           }
@@ -2488,16 +2580,6 @@ const PluginEntryPointMain = () => ({default: function start() {
     } finally { bitmap.close(); }
   }
 
-  function artworkTarget() {
-    const selected = viewedApp();
-    if (window.SteamUIStore?.MainInstanceUIMode === 4) return selected;
-    const surface = window.SteamUIStore?.MainWindow?.BrowserWindow || window;
-    const element = surface.document?.activeElement?.closest?.('[data-appid],[data-app-id],a[href*="/app/"]');
-    const value = element?.dataset?.appid || element?.dataset?.appId ||
-      element?.getAttribute('href')?.match(/\/app\/(\d+)/)?.[1];
-    return (Number(value) >>> 0) || selected;
-  }
-
   async function checkArtworkReset(id, key) {
     const previous = artworkKnownMasks.get(key);
     if (!previous) return;
@@ -2505,7 +2587,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       window.friendStore?.currentUserSteamID?.GetAccountID?.() || '');
     if (!account) return;
     const state = await rpc('ShortcutArtworkMask', {payload: JSON.stringify({account, appid: String(id)})});
-    if (!Number.isInteger(state?.mask) || artworkFocus !== id || artworkTarget() !== id) return;
+    if (!Number.isInteger(state?.mask) || artworkFocus !== id || viewedApp() !== id) return;
     if ((previous & ~state.mask) !== 0) {
       artworkKnownMasks.set(key, state.mask);
       artworkRetry.delete(key);
@@ -2845,8 +2927,8 @@ const PluginEntryPointMain = () => ({default: function start() {
     }catch(error){log('Install size display',error);}
     installShortcutLogoPosition();
     try{watchFriendIcons();}catch(error){log('Friend game icons',error);}
-    try { watchArtwork(artworkTarget()); } catch (error) { log("Artwork focus", error); }
-    try{installActivityLinks();installFriendsGameplayInfo();watchControllerPanelDetails();const id=viewedApp(),changed=lastSelection!==id;watchExternalPlaytimeFocus(id);if(changed){lastSelection=id;pollCloudStatus(runningShortcuts());}syncSelectedController(id);syncControllerPanel(id);if(changed){if(id>0)prepareSelected(id,true);if(id>=0x80000000){const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed(true);}}}
+    try { watchArtwork(viewedApp()); } catch (error) { log("Artwork focus", error); }
+    try{installActivityLinks();installFriendsGameplayInfo();watchControllerPanelDetails();const id=viewedApp(),changed=lastSelection!==id;watchExternalPlaytimeFocus(id);if(changed){lastSelection=id;pollCloudStatus(runningShortcuts());}syncSelectedController(id);syncControllerPanel(id);if(changed){if(id>0)prepareSelected(id,true);if(id>=0x80000000){const info=immediateInfo(id);if(info&&!officialApp(id))applyMetadata(id,info,false);installNativeActivity();installCommunityLoader();retryCommunityData(id);publishLibraryData();priorityPending=true;refreshOfficialIcons();scan();refreshViewedMetadata();if(linksReady)autoLinkViewed();}}}
     catch(e){log('Selected shortcut',e);}finally{if(!stopped)panelTimer=setTimeout(watchSelectedShortcut,100);}
   }
   function queryClients() {
@@ -4031,6 +4113,7 @@ const PluginEntryPointMain = () => ({default: function start() {
           overrides:fields,igdb_id:igdb.id,media:igdb.media};
         const response=await rpc('SetSteamLink',{payload:JSON.stringify(request)});
         if(!response?.ok)throw Error(response?.error||'Could not save game details.');
+        if(remove)autoLinkRetry.delete(Number(appid)>>>0);
         finishGameLink(appid,response.links||{},true);
         if(remove){setFields({});setSteamApp('');setIgdb({});}
         setLinkStatus(remove?'Link and overrides removed.':'Game link saved.');
@@ -4131,7 +4214,7 @@ const PluginEntryPointMain = () => ({default: function start() {
         ...Object.entries({name:'Name override',description:'Description override',developers:'Developers (comma-separated)',
           publishers:'Publishers (comma-separated)',release_date:'Release date override'}).map(([key,label])=>
           text(label,fields[key],value=>setFields({...fields,[key]:value}),key==='description'?'textarea':'input')),
-        h('div',{style:actions},action('Save link',()=>save()),linked(appid)?action('Remove link and overrides',()=>save(true)):null),
+        h('div',{style:actions},action('Save link',()=>save()),entry.steam_appid||entry.igdb_id||Object.keys(entry.overrides||{}).length?action('Remove link and overrides',()=>save(true)):null),
         ),
       sourceSection,
       accordion('Game music',false,
@@ -5114,7 +5197,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     const source=native&&window.appStore?.GetAppOverviewByAppID?.(native);
     const real=source&&Number(source.appid)===native?source:null;
     const cached=native&&!real?cachedControllerDetails(native):null;
-    if(native&&!real&&(!cached||Date.now()-cached.at>=86400000))controllerDetails(native);
+    if(native&&!real&&(!cached||Date.now()-cached.at>=86400000)&&viewedApp()===id)controllerDetails(native);
     const has=key=>native?(real?!!real.BHasStoreCategory?.(key):cached?cached.categories.has(key):key===28):key===28;
     const categories=new Set(original.categories);
     for(const key of controllerCategoryIds){if(has(key))categories.add(key);else categories.delete(key);}
@@ -5234,9 +5317,11 @@ const PluginEntryPointMain = () => ({default: function start() {
             'PhalkLocalAchievements.igdb.','PhalkLocalAchievements.officialIcons.',
             'PhalkLocalAchievements.steamTemplates.','PhalkLocalAchievements.controller.',
             'PhalkNonSteamLibrary.library.v1.','PhalkNonSteamLibrary.iconCheck.v1.',
+            'PhalkNonSteamLibrary.logoPosition.v2.',
             'PhalkNonSteamLibrary.autoAddCheck.v1.','PhalkNonSteamLibrary.musicOptions.v1.',
             'HomePlaytime.'
           ];
+          logoPositions.clear();
           const keys=[];
           for(let i=0;i<localStorage.length;i++){const key=localStorage.key(i);if(key&&prefixes.some(prefix=>key.startsWith(prefix)))keys.push(key);}
           for(const key of keys)localStorage.removeItem(key);
@@ -5294,7 +5379,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     if (panels && panels[pluginName]===settingsPanel) delete panels[pluginName];
     settingsPanel=undefined;
   }
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installPowerMenu().catch(error=>log('Power menu',error));
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
@@ -5308,7 +5393,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   runningTimer=setTimeout(scanRunning,0);
   playTimer=setTimeout(refreshPlaytime,0);
   panelTimer=setTimeout(watchSelectedShortcut,0);
-  loadLinks().then(()=>{if(!stopped){linksReady=true;syncSelectedController(viewedApp());scheduleControllerSync();publishLibraryData();refreshViewedMetadata();autoLinkViewed(true);}}).catch(e=>console.warn('[PhalkLocalAchievements] links',e));
+  loadLinks().then(()=>{if(!stopped){linksReady=true;syncSelectedController(viewedApp());scheduleControllerSync();publishLibraryData();refreshViewedMetadata();autoLinkViewed();}}).catch(e=>console.warn('[PhalkLocalAchievements] links',e));
   linkTimer=setTimeout(refreshViewedMetadata,0);
   propertyTimer=setTimeout(watchGameProperties,0);
   startGameMusic();

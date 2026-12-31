@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.9
+
+- Automatic linking, artwork, achievements and controller lookups now focus on the open game (the background updates have been removed to avoid possible crashes and poor performance on larger libraries).
+- SteamGridDB requests now run outside the plugin process to reduce the risk of crashes when a request fails.
+- Linked games now use the Steam store logo position and size when available, including games with existing logos. Manual adjustments take priority.
+- Logo placement now updates on the open game page as soon as the store details arrive.
+- Automatic linking now recognizes more edition names.
+- Automatic linking now recognizes titles with an acronym before the full name, such as **FTL: Faster Than Light**.
+- SteamGridDB can now fill missing artwork for unlinked games with a year in the title when the name and release year match.
+- After removing a link, switch to another game and return to retry immediately. **Don't link this game** stays enabled if you had it turned on.
+
 ## 0.3.8
 
 - Fixed missing Epic and GOG icons. Steam now shows the store logo for shortcuts without a custom icon.
