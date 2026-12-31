@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed automatic linking for games with subtitles. SteamGridDB now searches for the full title.
+
 ## 0.3.5
 
 - Existing IGDB-linked games are checked once for a Steam link through Steam and SteamGridDB.

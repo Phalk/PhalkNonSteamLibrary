@@ -1023,15 +1023,17 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   function steamSearchTerms(name,includeShorter=false){
     const full=String(name||'').trim();
-    const terms=[full];
+    const cleaned=cleanTitle(full);
+    const fullTitles=cleaned&&cleaned!==full?[full,cleaned]:[full];
+    const queries=[...fullTitles];
     const words=full.split(/\s+/);
     const base=full.split(/\s+[-\u2010-\u2015\u2212]\s+|:\s+/)[0].trim();
-    if(base.length>=3&&base!==full)terms.push(base);
-    if((includeShorter||terms.length===1)&&words.length>=5){
+    if(base.length>=3&&base!==full)queries.push(base);
+    if((includeShorter||queries.length===fullTitles.length)&&words.length>=5){
       const shorter=words.slice(0,Math.ceil(words.length*0.65)).join(' ');
-      if(!terms.some(term=>matchName(term)===matchName(shorter)))terms.push(shorter);
+      if(!queries.some(term=>matchName(term)===matchName(shorter)))queries.push(shorter);
     }
-    return terms;
+    return {fullTitles,queries};
   }
   async function confirmedSteamGame(appid,expectedTitle){
     if(!appid)return;
@@ -1044,11 +1046,9 @@ const PluginEntryPointMain = () => ({default: function start() {
   async function findSteamMatches(name,stillRelevant,onAmbiguous,steamOnly=false){
     const wanted=titleKey(name);
     if(!wanted)return [];
-    const terms=steamSearchTerms(name);
-    const cleaned=cleanTitle(name);
-    if(cleaned&&cleaned!==terms[0])terms.splice(1,0,cleaned);
+    const {fullTitles,queries}=steamSearchTerms(name);
     let candidate,fromSteamGrid=false;
-    for(const term of terms){
+    for(const term of queries){
       if(!stillRelevant())return [];
       const result=await rpc('SearchSteamGames',{term});
       if(result?.error)throw Error(result.error);
@@ -1059,8 +1059,13 @@ const PluginEntryPointMain = () => ({default: function start() {
     }
     if(!stillRelevant())return [];
     if(!candidate&&!steamOnly){
-      candidate=await rpc('GetSteamGridDBSteamAppId',{term:terms[terms.length-1]});
-      if(candidate?.error)throw Error(candidate.error);
+      // SteamGridDB matches against the query itself. Never drop the subtitle.
+      for(const term of fullTitles){
+        if(!stillRelevant())return [];
+        candidate=await rpc('GetSteamGridDBSteamAppId',{term});
+        if(candidate?.error)throw Error(candidate.error);
+        if(candidate?.appid||candidate?.ambiguous)break;
+      }
       fromSteamGrid=!!candidate?.appid;
     }
     if(candidate?.ambiguous&&stillRelevant())onAmbiguous?.();
@@ -3880,7 +3885,7 @@ const PluginEntryPointMain = () => ({default: function start() {
         let response;
         try{
           if(source==='steam'){
-            const queries=steamSearchTerms(search,true);
+            const {queries}=steamSearchTerms(search,true);
             const found=new Map();
             for(const term of queries){
               if(term.length<2)continue;
