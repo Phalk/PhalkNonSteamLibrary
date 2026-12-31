@@ -22,6 +22,7 @@ The plugin reads achievement progress from local files, syncs progress from Retr
 - **Import games from your PC** and fill in missing covers, backgrounds, logos and game details.
 - **Edit game details** such as the title, description, developer, publisher and release date.
 - **See who plays a linked game** and browse Steam news, community posts and controller support details.
+- **Show non-Steam game icons in the friends list** when Steam would otherwise display N/A.
 - **Hide a game from your library** or **appear offline to friends** while playing it.
 - **View screenshots, artwork and trailers** from IGDB for games without a Steam match.
 - **Sync cloud saves** for supported Epic and GOG games with an experimental option you enable per game.
