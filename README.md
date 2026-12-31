@@ -21,6 +21,7 @@ The plugin reads achievement progress from local files, syncs progress from Retr
 - **Import games from your PC** and fill in missing covers, backgrounds, logos and game details.
 - **Edit game details** such as the title, description, developer, publisher and release date.
 - **See who plays a linked game** and browse Steam news, community posts and controller support details.
+- **Hide a game from your library** or **appear offline to friends** while playing it.
 - **View screenshots, artwork and trailers** from IGDB for games without a Steam match.
 - **Sync cloud saves** for supported Epic and GOG games with an experimental option you enable per game.
 - **Play music as you browse** by choosing a track for each game.
@@ -52,13 +53,20 @@ Link a shortcut to its Steam counterpart to see which friends play it, read news
 
 Open **Game link** in the game's properties to change the match or edit the game's details. You can also turn off automatic linking for an individual game.
 
-Open **Privacy** in a non-Steam game's properties to hide it from your library or show it again. Hidden games are available under **View → Hidden Games**. Friends can still see when you play.
-
-To appear offline to friends, turn on **Appear invisible while playing this game** and launch it from the Steam library. This affects your entire Steam account. The plugin waits two seconds after Steam confirms Invisible before launching the game, then restores your previous status two seconds after the last protected game closes. If you were already Invisible or changed your status yourself, the plugin respects your choice.
-
 **A game added by hand on desktop**
 
 <img width="100%" alt="Manually added game in the Steam desktop library" src="https://github.com/user-attachments/assets/63b860c7-1474-4659-81ff-c088af6bc4bd" />
+
+## Privacy
+
+On desktop, open **Properties → Privacy** for a non-Steam game. In Big Picture, open **Phalk Non-Steam Library Properties → Privacy**.
+
+- **Hide this game in my library** moves the game to **View → Hidden Games**. Turn the setting off to show it again. Friends can still see when you play.
+- **Appear invisible while playing this game** makes your entire Steam account appear offline to friends. This option is off by default. Turn it on for the games you want and launch them with **Play** in the Steam library.
+
+The plugin waits two seconds after Steam confirms **Invisible** before launching the game. If Steam takes more than five seconds to confirm, the plugin cancels the launch and tells you why.
+
+Two seconds after the last game using this option closes, the plugin restores your previous status. If you were already invisible or changed your status yourself, it respects your choice.
 
 ## Epic Games and GOG library management
 
