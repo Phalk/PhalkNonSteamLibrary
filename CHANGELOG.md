@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.7
+
+- Fixed **Add all** failing on the first Epic library import. The plugin now verifies and finishes installing Legendary before adding your games.
+
 ## 0.3.6
 
 - Added **Privacy** to non-Steam game properties on desktop and in Big Picture. Hide or unhide a game in your library directly from its properties.

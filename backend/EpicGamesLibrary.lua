@@ -291,10 +291,12 @@ local function prepareLegendary()
   if not isWindows() then return nil, 'This Epic integration currently requires Windows.' end
   ensureDirectories()
   if fs.is_file(legendaryPath) then return legendaryPath end
+  -- Recover downloads left by earlier versions through the same verification stage.
+  local partial = legendaryPath .. '.download'
+  if fs.is_file(partial) then return partial end
   local ok, http = pcall(require, 'http')
   if not ok or type(http.download) ~= 'function' then return nil, 'The download service is unavailable.' end
   local url = 'https://github.com/legendary-gl/legendary/releases/download/' .. legendaryVersion .. '/legendary_windows_x64.exe'
-  local partial = legendaryPath .. '.download'
   local called, response = pcall(http.download, url, partial, { timeout = 300 })
   if not called or type(response) ~= 'table' or tonumber(response.status) ~= 200 then
     os.remove(partial)
@@ -430,7 +432,8 @@ local function startJob(account, action, appName, installPath)
   end
   local job = { account = account, action = action, app_name = appName, executable = executable,
     args = args, state = 'running', progress = 0, partial_path = installPath }
-  if executable ~= defaultLegendaryPath then
+  -- Only an existing, explicitly configured executable can bypass the bundled tool check.
+  if executable == legendaryPath and legendaryPath ~= defaultLegendaryPath then
     local stage, stageArgs, stageName = 'game', job.args, 'job-' .. job.app_name
     if not sessionMatches(account) then
       local code, err = exchangeCode(account)
