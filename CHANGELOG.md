@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.6
 
-- Fixed automatic linking for games with subtitles. SteamGridDB now searches for the full title.
+- Added **Privacy** to non-Steam game properties on desktop and in Big Picture. Hide or unhide a game in your library directly from its properties.
+- Enable **Appear invisible while playing this game** and launch from the Steam library to appear offline to friends. The plugin waits two seconds after Steam confirms Invisible before launching the game and two seconds after the last protected game closes before restoring your status.
+- Fixed automatic linking for games with sub names. SteamGridDB now searches for the full name.
+- You can now import hidden GOG games and choose whether they appear in your Steam library or under **Hidden Games**. Enable **Import hidden GOG games** in GOG settings to use this option.
 
 ## 0.3.5
 

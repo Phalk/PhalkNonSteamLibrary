@@ -4206,6 +4206,177 @@ const PluginEntryPointMain = () => ({default: function start() {
         rows.slice(1).forEach((row,i)=>row.style.display=previous[i+1]);
       });
   }
+  function privacyAccount(){
+    return String(window.friendStore?.currentUserSteamID?.GetAccountID?.()||window.appStore?.m_cm?.steamid?.GetAccountID?.()||'');
+  }
+  function invisibleKey(account,appid){
+    return 'PhalkNonSteamLibrary.invisible.v1.'+account+'.'+(Number(appid)>>>0);
+  }
+  const invisibleDelay=2000;
+  function installInvisibleLaunch(){
+    const apps=window.SteamClient?.Apps;
+    if(typeof apps?.RunGame!=='function')return;
+    const original=apps.RunGame;
+    let session,registration;
+    const notify=message=>showGlobalToast('invisible-launch',message,{duration:5000});
+    function clearSession(){
+      if(!session)return;
+      clearTimeout(session.timer);
+      clearTimeout(session.restoreTimer);
+      session=undefined;
+    }
+    function restore(){
+      const current=session;
+      clearSession();
+      if(!current?.previous||privacyAccount()!==current.account||current.status.GetPersonaState()!==7)return;
+      if([...runningShortcuts()].some(id=>cacheRead(invisibleKey(current.account,id))===true))return;
+      if(current.previous===3)current.status.SetUserAway();
+      else current.status.SetUserOnline();
+    }
+    function finish(id){
+      if(!session?.games.delete(id)||session.games.size)return;
+      clearTimeout(session.timer);
+      session.restoreTimer=setTimeout(restore,invisibleDelay);
+    }
+    function lifetime({unAppID,bRunning}){
+      const id=Number(unAppID)>>>0,game=session?.games.get(id);
+      if(!game||!game.started)return;
+      if(bRunning===true){
+        game.lifetimeEvent=true;
+        game.running=true;
+      }
+      if(bRunning===false)finish(id);
+    }
+    function checkSession(){
+      const current=session;
+      if(!current||!current.games.size)return;
+      const {account,status,games}=current;
+      const now=Date.now(),invisible=status.GetPersonaState()===7;
+      if(account!==privacyAccount()||(!invisible&&(current.readyAt||now>=current.deadline))){
+        if([...games.values()].some(game=>!game.started))notify('Launch cancelled. Steam did not confirm Invisible status.');
+        clearSession();
+        return;
+      }
+      if(invisible&&!current.readyAt)current.readyAt=now+invisibleDelay;
+      const running=runningShortcuts();
+      for(const [id,game] of games){
+        if(!game.started){
+          if(!current.readyAt||now<current.readyAt)continue;
+          game.started=now;
+          showGlobalToast('invisible-launch','');
+          try{
+            Promise.resolve(original.apply(game.target,game.args)).catch(()=>{
+              if(session===current&&games.get(id)===game&&!game.running)finish(id);
+            });
+          }catch(error){finish(id);notify('Could not launch this game.');continue;}
+        }
+        if(running.has(id))game.running=true;
+        else if(game.running&&!game.lifetimeEvent)finish(id);
+        else if(!game.running&&now-game.started>=30000){
+          // An unconfirmed launch may still be pending. Keep the account invisible.
+          current.previous=undefined;
+          finish(id);
+          notify('Steam did not confirm the launch. Your status is still Invisible.');
+        }
+      }
+      if(session===current&&games.size){
+        const waiting=[...games.values()].some(game=>!game.started);
+        current.timer=setTimeout(checkSession,waiting?100:500);
+      }
+    }
+    function runGame(...args){
+      const gameId=String(args[0]),account=privacyAccount();
+      if(!account||!/^\d{1,20}$|^-\d{1,10}$/.test(gameId))return original.apply(this,args);
+      const number=BigInt(gameId);
+      const id=Number(number>0xffffffffn?number>>32n:number)>>>0;
+      if(id<0x80000000||cacheRead(invisibleKey(account,id))!==true)return original.apply(this,args);
+      const friends=window.g_FriendsUIApp;
+      const status=friends?.GetCurrentUserStatusInterface?.();
+      const previous=status?.GetPersonaState?.();
+      if(previous===0&&friends?.FriendStore?.BIsOfflineMode?.())return original.apply(this,args);
+      if(![1,3,4,7].includes(previous)||typeof status?.SetUserInvisible!=='function'){
+        notify('Launch cancelled. Steam Friends status is unavailable.');
+        return;
+      }
+      if(session&&(session.account!==account||session.status!==status||session.readyAt&&previous!==7))clearSession();
+      if(!session){
+        const prior=previous===4?friends.FriendStore?.GetPersonaStatePreference?.()||1:previous;
+        session={account,status,previous:prior===7?undefined:prior,games:new Map(),deadline:Date.now()+5000};
+        if(previous!==7){
+          try{status.SetUserInvisible();}
+          catch{
+            clearSession();
+            notify('Launch cancelled. Steam could not switch to Invisible.');
+            return;
+          }
+        }
+      }
+      if(session.games.has(id))return;
+      clearTimeout(session.restoreTimer);
+      session.games.set(id,{target:this,args});
+      if(!session.readyAt||Date.now()<session.readyAt)notify('Waiting for Invisible status before launching…');
+      if(session.games.size===1)checkSession();
+    }
+    try{
+      apps.RunGame=runGame;
+      if(apps.RunGame!==runGame)return;
+      registration=window.SteamClient?.GameSessions?.RegisterForAppLifetimeNotifications?.(lifetime);
+    }catch(error){log('Invisible launch',error);}
+    if(apps.RunGame!==runGame)return;
+    return ()=>{
+      if(apps.RunGame===runGame)apps.RunGame=original;
+      registration?.unregister?.();
+      if(session?.games.size){
+        if([...session.games.values()].some(game=>game.started))clearSession();
+        else restore();
+      }
+    };
+  }
+  const stopInvisibleLaunch=installInvisibleLaunch();
+  function ShortcutPrivacyPanel({appid}){
+    const React=window.SP_REACT,h=React.createElement;
+    const ui=useSettingsUI();
+    const store=window.appStore;
+    const app=store?.GetAppOverviewByAppID?.(appid)||store?.m_mapApps?.get(appid)||store?.m_mapApps?.get(appid|0);
+    const collections=window.collectionStore;
+    const available=isShortcutApp(app)&&typeof collections?.BIsHidden==='function'&&typeof collections?.SetAppsAsHidden==='function';
+    const [hidden,setHidden]=React.useState(()=>available&&!!collections.BIsHidden(app.appid));
+    const [error,setError]=React.useState('');
+    const account=privacyAccount(),key=invisibleKey(account,appid);
+    const [invisible,setInvisible]=React.useState(()=>cacheRead(key)===true);
+    React.useEffect(()=>{setInvisible(cacheRead(key)===true);},[key]);
+    function changeInvisible(value){
+      if(!cacheWrite(key,value)){setError('Could not save the Invisible setting.');return;}
+      setError('');
+      setInvisible(value);
+    }
+    React.useEffect(()=>{
+      if(!available)return;
+      const refresh=()=>setHidden(!!collections.BIsHidden(app.appid));
+      refresh();
+      const timer=setInterval(refresh,500);
+      return()=>clearInterval(timer);
+    },[available,collections,app?.appid]);
+    async function change(value){
+      setError('');
+      try{
+        await collections.SetAppsAsHidden([app.appid],value);
+        const current=!!collections.BIsHidden(app.appid);
+        setHidden(current);
+        if(current!==value)setError('Steam could not change the visibility of this game.');
+      }catch{setError('Steam could not change the visibility of this game.');}
+    }
+    return h('div',{style:formStyles.page},ui.section('Library visibility',
+      ui.toggle('Hide this game in my library',hidden,change,{disabled:!available}),
+      ui.status('Hidden games are available under View → Hidden Games. Friends can still see when you play.'),
+      !available?ui.status('Steam library controls are unavailable.',{role:'alert'}):null),
+      ui.section('Friends',
+        ui.toggle('Appear invisible while playing this game',invisible,changeInvisible,{disabled:!account||!stopInvisibleLaunch}),
+        ui.status('Launch from the Steam library. Your whole account appears offline to friends. The plugin waits 2 seconds after Steam confirms Invisible before launching, then 2 seconds after you quit before restoring your status.'),
+        !stopInvisibleLaunch?ui.status('Steam launch controls are unavailable.',{role:'alert'}):null,
+        error?ui.status(error,{role:'alert'}):null));
+  }
+  const privacyRoute='/app/:appid/properties/privacy';
   const cloudRoute='/app/:appid/properties/phalklibrary-cloud-saves';
   function addPropertyPages(tabs,appid,nativePage){
     const React=window.SP_REACT;
@@ -4214,6 +4385,13 @@ const PluginEntryPointMain = () => ({default: function start() {
     const link=base+'/phalklibrary';
     const manualRoute='/app/:appid/properties/phalklibrary-manual-achievements';
     const added=[];
+    if(appid>=0x80000000&&!tabs.some(tab=>tab?.route===privacyRoute||tab?.link===base+'/privacy')){
+      const privacyTab={title:'Privacy',route:privacyRoute,link:base+'/privacy',
+        content:React.createElement(ShortcutPrivacyPanel,{key:appid,appid})};
+      const recording=tabs.findIndex(tab=>tab?.route==='/app/:appid/properties/gamerecording');
+      tabs.splice(recording<0?tabs.length:recording+1,0,privacyTab);
+      added.push(privacyTab);
+    }
     if(!tabs.some(tab=>tab?.route===route)){
       const tab={title:'Phalk Non-Steam Library',route,link,content:React.createElement(GamePropertiesPanel,{key:appid,appid})};
       tabs.push(tab);added.push(tab);
@@ -4522,20 +4700,22 @@ const PluginEntryPointMain = () => ({default: function start() {
   function BigPictureProperties({appid,closeModal,ModalRoot}){
     const React=window.SP_REACT,h=React.createElement;
     const ui=useSettingsUI();
-    const cloudAvailable=supportsCloudSavesApp(appid);
-    const [manual,setManual]=React.useState(false);
-    const [cloud,setCloud]=React.useState(false);
+    const panels=[
+      ['Phalk Non-Steam Library',GamePropertiesPanel],
+      ['Manual Achievements',ManualAchievementPropertiesPanel]
+    ];
+    if(supportsCloudSavesApp(appid))panels.push(['Cloud Saves',CloudSavesPropertiesPanel]);
+    if(appid>=0x80000000)panels.push(['Privacy',ShortcutPrivacyPanel]);
+    const [selected,setSelected]=React.useState(()=>GamePropertiesPanel);
     const scroll=React.useRef(null);
-    React.useEffect(()=>{if(scroll.current)scroll.current.scrollTop=0;},[manual,cloud]);
-    const Panel=cloud&&cloudAvailable?CloudSavesPropertiesPanel:manual?ManualAchievementPropertiesPanel:GamePropertiesPanel;
-    const disconnected=backendQueue.retryAfter>Date.now();
+    React.useEffect(()=>{if(scroll.current)scroll.current.scrollTop=0;},[selected]);
+    const Panel=panels.some(([,component])=>component===selected)?selected:GamePropertiesPanel;
+    const disconnected=Panel!==ShortcutPrivacyPanel&&backendQueue.retryAfter>Date.now();
     return h(ModalRoot,{closeModal,onCancel:closeModal,bOKDisabled:true},
       h('div',{style:{width:'100%',minWidth:0,boxSizing:'border-box',margin:'0 auto',maxHeight:'68vh',display:'flex',flexDirection:'column',gap:'12px'}},
         ui.heading('Game Properties','h2'),
-        h('div',{style:{display:'grid',gridTemplateColumns:'repeat(3,minmax(0,1fr))',gap:'12px'}},
-          ui.button('Phalk Non-Steam Library',{primary:!manual&&!cloud,onClick:()=>{setManual(false);setCloud(false);}}),
-          ui.button('Manual Achievements',{primary:manual,onClick:()=>{setManual(true);setCloud(false);}}),
-          cloudAvailable?ui.button('Cloud Saves',{primary:cloud,onClick:()=>{setManual(false);setCloud(true);}}):null),
+        h('div',{style:{display:'grid',gridTemplateColumns:'repeat('+Math.min(panels.length,3)+',minmax(0,1fr))',gap:'12px'}},
+          ...panels.map(([label,component])=>ui.button(label,{key:label,primary:Panel===component,onClick:()=>setSelected(()=>component)}))),
         h('div',{ref:scroll,style:{minHeight:0,minWidth:0,overflow:'auto',paddingRight:'12px'}},
           disconnected?ui.status(disconnectedMessage,{role:'alert'}):h(Panel,{appid}))));
   }
@@ -5020,7 +5200,7 @@ const PluginEntryPointMain = () => ({default: function start() {
 // ================================================================
 // BEGIN: PhalkLibrary / Startup and cleanup
 // ================================================================
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,createShortcutIcons,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,createShortcutIcons,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installPowerMenu().catch(error=>log('Power menu',error));
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
@@ -5689,16 +5869,18 @@ function startStoreLibrary({
   }
   async function importDetectedGame(name,path){
     let game=games.find(item=>item.app_name===name);
-    if(!game){await reload();game=games.find(item=>item.app_name===name);}
+    if(!game||game.hidden){await reload();game=games.find(item=>item.app_name===name);}
     if(!game)throw Error('This '+storeName+' game is not present in the connected account library.');
     await startOperation('import',game,path);
     while(!stopped&&lastJob?.app_name===name&&['running','paused'].includes(lastJob.state))await new Promise(resolve=>setTimeout(resolve,400));
     if(stopped||(lastJob?.app_name===name&&lastJob.state!=='done'))throw Error(lastJob?.error||'Could not import the '+storeName+' game.');
     const updated=(await reload()).find(item=>item.app_name===name)||game;
     const launch=await rpc('launcher');if(launch?.error)throw Error(launch.error);
-    const apps=window.SteamClient?.Apps;if(!apps?.AddShortcut)throw Error('Steam shortcut creation is unavailable.');
     let id=appIds.get(name);
-    if(!id||!overviewFor(id)){id=Number(await apps.AddShortcut(updated.title,launch.conhost,'',''))>>>0;if(!id)throw Error('Steam did not create the '+storeName+' shortcut.');appIds.set(name,id);await updateShortcut(id,updated,launch,true);}
+    if(!id||!overviewFor(id)){
+      id=await createStoreShortcut(updated,launch);
+      if(!id)throw Error('Steam did not create the '+storeName+' shortcut.');
+    }
     else await updateShortcut(id,updated,launch);
     saveIds();await addToCollection([id]);refreshSteam();return id;
   }
@@ -6096,6 +6278,32 @@ function startStoreLibrary({
     const until=Date.now()+timeout;
     return new Promise(resolve=>{const check=()=>{if(overviewFor(id)||Date.now()>=until)return resolve();setTimeout(check,50);};check();});
   }
+  async function createStoreShortcut(game,launch){
+    const apps=window.SteamClient?.Apps;
+    if(!apps?.AddShortcut)throw Error('Steam shortcut creation is unavailable.');
+    const hidden=isGog&&game.hideInSteam===true;
+    const collections=window.collectionStore;
+    if(hidden&&typeof collections?.SetAppsAsHidden!=='function')throw Error('Steam cannot hide this GOG shortcut right now.');
+    const conhost=String(launch.conhost).replace(/\//g,'\\');
+    const id=Number(await apps.AddShortcut(game.title,conhost,'',''))>>>0;
+    if(!id)return;
+    if(hidden){
+      // Steam needs the app overview before it can add a shortcut to Hidden Games.
+      try{
+        await waitForShortcut(id);
+        const overview=overviewFor(id);
+        if(!overview)throw Error('Steam did not load the new shortcut in time.');
+        await collections.SetAppsAsHidden([overview.appid],true);
+        if(collections.BIsHidden?.(overview.appid)===false)throw Error('Steam could not hide the new shortcut.');
+      }catch(error){
+        await apps.RemoveShortcut(id);
+        throw error;
+      }
+    }
+    appIds.set(game.app_name,id);
+    await updateShortcut(id,game,launch,true);
+    return id;
+  }
   async function updateShortcut(id,game,launch,isNew=false){
     const apps=window.SteamClient?.Apps;if(!apps)return;
     await waitForShortcut(id);
@@ -6115,8 +6323,6 @@ function startStoreLibrary({
       const currentCollection=window.collectionStore?.userCollections?.find(item=>item.displayName===collectionName);
       if(currentCollection&&!currentCollection.AsDragDropCollection?.())throw Error('A collection named '+collectionName+' already exists and cannot be edited. Rename it or choose a normal collection.');
       const launch=await rpc('launcher');if(launch?.error)throw Error(launch.error);
-      const apps=window.SteamClient?.Apps;if(!apps?.AddShortcut)throw Error('Steam shortcut creation is unavailable.');
-      const conhost=String(launch.conhost).replace(/\//g,'\\');
       let added=0;
       for(const game of list){
         if(appIds.has(game.app_name)){
@@ -6128,17 +6334,15 @@ function startStoreLibrary({
         }
         if(appIds.has(game.app_name))icons.forget(appIds.get(game.app_name));
         appIds.delete(game.app_name);
-        const id=await apps.AddShortcut(game.title,conhost,'','');
-        const normalized=Number(id)>>>0;if(!normalized)continue;
-        appIds.set(game.app_name,normalized);
-        await updateShortcut(normalized,game,launch,true);
-        added++;
+        if(await createStoreShortcut(game,launch))added++;
       }
-      saveIds();
       await addToCollection([...appIds.values()]);
       refreshSteam();
       return added;
-    }finally{addAllRunning=false;}
+    }finally{
+      saveIds();
+      addAllRunning=false;
+    }
   }
   const autoAddIntervalMs=5*60*1000;
   function scheduleAutoAdd(delay=autoAddIntervalMs){
@@ -6289,6 +6493,8 @@ function startStoreLibrary({
       const [cometExe,setCometExe]=React.useState('');
       const [connected,setConnected]=React.useState(false);
       const [autoAdd,setAutoAdd]=React.useState(false);
+      const [importHidden,setImportHidden]=React.useState(false);
+      const [keepHidden,setKeepHidden]=React.useState(true);
       const [busy,setBusy]=React.useState(false);
       const [message,setMessage]=React.useState('');
       const [confirmRemove,setConfirmRemove]=React.useState(false);
@@ -6313,6 +6519,10 @@ function startStoreLibrary({
           if(isGog)setCometExe(String(value?.cometPath||''));
           setConnected(value?.connected===true);
           setAutoAdd(autoAddNewGamesEnabled);
+          if(isGog){
+            setImportHidden(value?.importHiddenGames===true);
+            setKeepHidden(value?.keepHiddenInSteam!==false);
+          }
           setMessage(value?.connected?storeName+' account connected.':'Connect '+storeName+' in External accounts first.');
         }).catch(report);
         reload().catch(report);
@@ -6343,6 +6553,17 @@ function startStoreLibrary({
         }catch(error){setMessage(error.message||String(error));}finally{setBusy(false);}
       }
       async function toggleAutoAdd(value){setAutoAdd(value);try{const enabled=await saveAutoAddPreference(value);setAutoAdd(enabled);setMessage(enabled?'Auto-add new games is enabled. New games are checked every five minutes.':'Auto-add new games is disabled.');}catch(error){setAutoAdd(!value);setMessage(error.message||String(error));}}
+      async function saveHiddenImport(importHiddenGames,keepHiddenInSteam){
+        setBusy(true);
+        try{
+          const result=await rpc('set-hidden-import',{importHiddenGames,keepHiddenInSteam});
+          if(!result?.ok)throw Error(result?.error||'Could not save GOG settings.');
+          setImportHidden(importHiddenGames);
+          setKeepHidden(keepHiddenInSteam);
+          games=[];
+          setMessage('Hidden game settings saved for new shortcuts.');
+        }catch(error){setMessage(error.message||String(error));}finally{setBusy(false);}
+      }
       async function confirmRemoveAll(){setBusy(true);try{const count=await removeAll();setConfirmRemove(false);setMessage(`${count||0} ${storeName} shortcut(s) removed. Installed game files were not changed.`);}catch(error){setMessage(error.message||String(error));}finally{setBusy(false);}}
       return h('div',{style:window.PhalkNonSteamLibrary?.formStyles?.page},
         ui.section?.(storeName+' Library',ui.status?.(libraryHelp),
@@ -6350,6 +6571,8 @@ function startStoreLibrary({
           ui.button?.('Add all',{primary:true,disabled:busy||!connected,onClick:async()=>{setBusy(true);try{const n=await addAll();setMessage(`${n} game(s) added to the ${collectionName} collection.`);}catch(error){setMessage(error.message||String(error));}finally{setBusy(false);}}}),
           ui.button?.('Remove all',{disabled:busy,onClick:()=>setConfirmRemove(true)}),
           ui.toggle?.('Auto-add new games',autoAdd,toggleAutoAdd,{disabled:busy||!connected}),
+          isGog?ui.toggle?.('Import hidden GOG games',importHidden,value=>saveHiddenImport(value,keepHidden),{disabled:busy||!connected}):null,
+          isGog?ui.toggle?.('Keep them hidden in Steam',keepHidden,value=>saveHiddenImport(importHidden,value),{disabled:busy||!connected||!importHidden}):null,
           confirmRemove?h('div',{style:{display:'flex',alignItems:'center',gap:'10px',flexWrap:'wrap'}},ui.status?.('Remove '+storeName+' shortcuts from Steam? Installed files will remain on disk.'),ui.button?.('Confirm removal',{primary:true,disabled:busy,onClick:confirmRemoveAll}),ui.button?.('Cancel',{disabled:busy,onClick:()=>setConfirmRemove(false)})):null,
           ['running','paused'].includes(lastJob?.state)?ui.button?.('Cancel operation',{onClick:()=>cancelJob().catch(reportError)}):null,
           ui.status?.(message,{role:'status','aria-live':'polite'})),

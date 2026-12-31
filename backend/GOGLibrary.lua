@@ -47,6 +47,7 @@ local updateCache = {}
 local function listGOG(account)
   local user = GOGLibraryCredentials(account)
   if not user then return nil, 'Connect GOG in External accounts first.' end
+  local settings = loadGOGSettings()
   local games, seen, page = {}, {}, 1
   repeat
     local response, data = request('GET', 'https://embed.gog.com/account/getFilteredProducts?mediaType=1&page=' .. page,
@@ -56,8 +57,10 @@ local function listGOG(account)
     end
     for _, product in ipairs(data.products) do
       local id = tostring(product.id)
-      if validAccount(id) and not seen[id] and not product.isDlc and not product.isHidden then
-        games[#games+1] = { app_name = id, title = product.title or id }
+      local hidden = product.isHidden == true
+      if validAccount(id) and not seen[id] and not product.isDlc and (not hidden or settings.importHiddenGames == true) then
+        games[#games+1] = { app_name = id, title = product.title or id, hidden = hidden,
+          hideInSteam = hidden and settings.keepHiddenInSteam ~= false }
         seen[id] = true
       end
     end
@@ -792,7 +795,17 @@ local function storeAction(account, action, requestValue)
     return { connected = saved ~= nil and type(saved.refreshToken) == 'string' and saved.refreshToken ~= '',
       gogdlPath = gogdlPath, cometPath = comet, defaultInstallPath = defaultInstallPath,
       installPath = type(settings.installPath) == 'string' and settings.installPath ~= '' and settings.installPath or defaultInstallPath,
-      autoAddNewGames = settings.autoAddNewGames == true }
+      autoAddNewGames = settings.autoAddNewGames == true,
+      importHiddenGames = settings.importHiddenGames == true, keepHiddenInSteam = settings.keepHiddenInSteam ~= false }
+  elseif action == 'set-hidden-import' then
+    if type(requestValue.importHiddenGames) ~= 'boolean' or type(requestValue.keepHiddenInSteam) ~= 'boolean' then
+      return { error = 'Invalid hidden game import settings.' }
+    end
+    local settings = loadGOGSettings()
+    settings.importHiddenGames = requestValue.importHiddenGames
+    settings.keepHiddenInSteam = requestValue.keepHiddenInSteam
+    if not writeJson(gogSettingsPath, settings) then return { error = 'Could not save GOG settings.' } end
+    return { ok = true }
   elseif action == 'launcher' then
     local executable = powershell
     local systemRoot = os.getenv('SystemRoot') or 'C:\\Windows'
