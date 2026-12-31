@@ -187,7 +187,7 @@ When you open a game, the plugin checks each artwork slot for an existing image.
 
 Each store has its own default installation folder and **Refresh library** button. **Remove all** removes that store's shortcuts from Steam and keeps the installed game files. For an imported GOG installation, **Uninstall** removes the registration and keeps the files on disk.
 
-Steam displays installation progress and required disk space using data from the corresponding store. The plugin adds store icons to new shortcuts and preserves custom icons. Launch parameters are passed to the game through the store's launch tools.
+Steam displays installation progress and required disk space using data from the corresponding store. When a shortcut has no custom icon, the plugin shows the store logo in the library without changing the saved shortcut. Launch parameters are passed to the game through the store's launch tools.
 
 The plugin can download the Windows tools it needs or use configured executable paths.
 

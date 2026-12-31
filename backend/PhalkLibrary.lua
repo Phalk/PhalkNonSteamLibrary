@@ -1481,6 +1481,25 @@ function PollSteamArtwork(token)
   return json.encode({format=format, data=utils.base64_encode(image)})
 end
 
+function GetStoreShortcutIcons(account)
+  if not require('phalk_config').validAccount(account) then return '{}' end
+  local path = fs.join(millennium.steam_path(), 'userdata', account, 'config', 'shortcuts.vdf')
+  local icons = {}
+  for _, game in ipairs(require('shortcuts').parse(path) or {}) do
+    local exe = (game.exe or ''):lower():gsub('"', ''):gsub('/', '\\')
+    local icon = (game.icon or ''):lower():gsub('"', ''):gsub('/', '\\'):gsub(',%s*0$', '')
+    local args = (game.launch_options or ''):lower()
+    if game.appid >= 2147483648 and exe:match('\\conhost%.exe$') and (icon == '' or icon == exe)
+        and args:match('^%s*%-%-headless%s') and args:match('%slaunch%s') then
+      local provider = args:match('[/\\](%a+)%-launch%.ps1"')
+      if provider == 'gog' or provider == 'epic' then
+        icons[string.format('%.0f', game.appid)] = provider
+      end
+    end
+  end
+  return json.encode(icons)
+end
+
 function ShortcutArtworkMask(payload)
   local request = json.decode(payload)
   local account, id = tostring(request.account), tostring(request.appid)
@@ -1739,55 +1758,52 @@ const PluginEntryPointMain = () => ({default: function start() {
     return {restore,replace,update,paths,titles,autoAddDelay,markAutoAdd,hydrateSteam,sizeSource,
       get ready(){return ready;},get revision(){return revision;}};
   }
-  function createShortcutIcons(provider,accountId,appIds,readShortcut,rpc){
-    const pending=new Map();
-    const keyFor=(user,id)=>'PhalkNonSteamLibrary.iconCheck.v1.'+provider+'.'+user+'.'+id;
-    const normalize=path=>String(path||'').trim().split(',')[0].replace(/"/g,'').replace(/\//g,'\\').toLowerCase();
-    function forget(id){
-      try{localStorage.removeItem(keyFor(accountId(),id));}catch{}
+  const storeIconUrls=/* @STORE_ICONS@ */ {};
+  const storeIconProviders=new Map(), customShortcutIcons=new Set();
+  let iconOwner, restoreIconObserver;
+  function setStoreShortcutIcon(id,provider){
+    id=Number(id)>>>0;
+    if(provider)storeIconProviders.set(id,provider);
+    else{
+      storeIconProviders.delete(id);
+      customShortcutIcons.delete(id);
     }
-    async function apply(name,id,launch,isNew=false){
-      const user=accountId(),key=keyFor(user,id);
-      const apps=window.SteamClient?.Apps;
-      if(!user||!launch?.icon||typeof apps?.SetShortcutIcon!=='function')return;
-      if(isNew)forget(id);
-      else if(cacheRead(key)===name)return;
-      if(pending.has(key))return pending.get(key);
-      const current=()=>!stopped&&accountId()===user&&appIds.get(name)===id;
-      const task=(async()=>{
-        if(!current())return;
-        if(!isNew){
-          const details=await readShortcut(id);
-          if(!current())return;
-          const args=String(details?.strShortcutLaunchOptions||details?.strLaunchOptions||'').toLowerCase();
-          const launcher=provider==='gog'?'gog-launch.ps1':'epic-launch.ps1';
-          const icon=normalize(details?.strShortcutIcon);
-          // An empty value can mean Steam omitted an existing custom icon.
-          if(!icon||!args.includes(launcher))return;
-          if(icon!==normalize(launch.conhost)&&!icon.endsWith('\\conhost.exe')){
-            cacheWrite(key,name);
-            return;
-          }
-        }
-        const result=await apps.SetShortcutIcon(id,String(launch.icon));
-        if(current()&&result!==false)cacheWrite(key,name);
-      })().finally(()=>pending.delete(key));
-      pending.set(key,task);
-      return task;
-    }
-    async function check(){
-      const user=accountId();
-      if(!user||typeof window.SteamClient?.Apps?.SetShortcutIcon!=='function')return;
-      const unchecked=[...appIds].filter(([name,id])=>cacheRead(keyFor(user,id))!==name);
-      if(!unchecked.length)return;
-      const launch=await rpc('launcher');
-      if(!launch?.icon||user!==accountId())return;
-      for(let start=0;start<unchecked.length&&!stopped;start+=20){
-        const batch=unchecked.slice(start,start+20);
-        await Promise.allSettled(batch.map(([name,id])=>apply(name,id,launch)));
+  }
+  function storeShortcutIcon(app){
+    const id=Number(app?.appid)>>>0;
+    if(!isShortcutApp(app)||app.icon_hash||customShortcutIcons.has(id)||iconOwner!==currentSteamAccount())return;
+    return storeIconUrls[storeIconProviders.get(id)];
+  }
+  function loadStoreShortcutIcons(){
+    const user=currentSteamAccount();
+    if(!user||user===iconOwner||typeof window.appStore?.GetIconURLForApp!=='function')return;
+    iconOwner=user;
+    storeIconProviders.clear();
+    customShortcutIcons.clear();
+    rpc('GetStoreShortcutIcons',{account:user}).then(icons=>{
+      if(stopped||user!==iconOwner||user!==currentSteamAccount())return;
+      const changed=[];
+      const store=window.appStore;
+      for(const [key,provider] of Object.entries(icons||{})){
+        const id=Number(key)>>>0;
+        if(!storeIconUrls[provider]||customShortcutIcons.has(id))continue;
+        setStoreShortcutIcon(id,provider);
+        const app=store?.GetAppOverviewByAppID?.(id)||store?.m_mapApps?.get(id)||store?.m_mapApps?.get(id|0);
+        if(app)changed.push(app);
       }
-    }
-    return {apply,check,forget};
+      if(changed.length)window.collectionStore?.OnAppOverviewChange?.(changed,[]);
+    }).catch(error=>{if(iconOwner===user)iconOwner=undefined;log('Store icons',error);});
+  }
+  function observeShortcutIcons(){
+    const apps=window.SteamClient?.Apps;
+    const api=window.MILLENNIUM_API;
+    if(restoreIconObserver||typeof apps?.SetShortcutIcon!=='function'||!api?.beforePatch)return;
+    const undo=api.beforePatch(apps,'SetShortcutIcon',([id,path])=>{
+      id=Number(id)>>>0;
+      if(path)customShortcutIcons.add(id);
+      else customShortcutIcons.delete(id);
+    });
+    restoreIconObserver=()=>{undo?.();restoreIconObserver=undefined;};
   }
   function cacheWrite(key,value){
     let raw;try{raw=JSON.stringify(value);localStorage.setItem(key,raw);return true;}catch(e){if(e?.name!=='QuotaExceededError'&&e?.code!==22)return false;}
@@ -1864,7 +1880,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   const isShortcutApp=app=>(Number(app?.appid)>>>0)>=0x80000000;
   // These synchronous Steam methods require the real shortcut identity for
   // launching and icon loading. Keep the exception scoped to the exact app.
-  function preserveShortcutMethod(target,key,selectApp) {
+  function preserveShortcutMethod(target,key,selectApp,resolve) {
     let owner=target;
     while (owner && !Object.hasOwn(owner,key)) owner=Object.getPrototypeOf(owner);
     if (!owner || shortcutNativeMethods.get(owner)?.has(key)) return;
@@ -1875,7 +1891,9 @@ const PluginEntryPointMain = () => ({default: function start() {
       if (!isShortcutApp(app)) return original.apply(this,args);
       const depth=shortcutIdentityDepth.get(app)||0;
       shortcutIdentityDepth.set(app,depth+1);
-      try { return original.apply(this,args); }
+      try {
+        return resolve?.(app) || original.apply(this,args);
+      }
       finally {
         if (depth) shortcutIdentityDepth.set(app,depth);
         else shortcutIdentityDepth.delete(app);
@@ -1916,6 +1934,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   function restoreShortcutClassification() {
     restoreShortcutLogo?.();
+    restoreIconObserver?.();
     for (const undo of shortcutClassificationPatches.values()) undo();
     shortcutClassificationPatches.clear();
     for (const methods of shortcutNativeMethods.values()) for (const undo of methods.values()) undo();
@@ -1942,7 +1961,9 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   function classifyLibraryShortcuts(apps) {
     installShortcutLogoPosition();
-    preserveShortcutMethod(window.appStore,'GetIconURLForApp',(_self,args)=>args[0]);
+    preserveShortcutMethod(window.appStore,'GetIconURLForApp',(_self,args)=>args[0],storeShortcutIcon);
+    observeShortcutIcons();
+    loadStoreShortcutIcons();
     if (!apps?.values) return;
     for (const app of apps.values()) {
       if (isShortcutApp(app)) installShortcutClassification(app);
@@ -4286,7 +4307,7 @@ const PluginEntryPointMain = () => ({default: function start() {
         rows.slice(1).forEach((row,i)=>row.style.display=previous[i+1]);
       });
   }
-  function privacyAccount(){
+  function currentSteamAccount(){
     return String(window.friendStore?.currentUserSteamID?.GetAccountID?.()||window.appStore?.m_cm?.steamid?.GetAccountID?.()||'');
   }
   function invisibleKey(account,appid){
@@ -4308,7 +4329,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     function restore(){
       const current=session;
       clearSession();
-      if(!current?.previous||privacyAccount()!==current.account||current.status.GetPersonaState()!==7)return;
+      if(!current?.previous||currentSteamAccount()!==current.account||current.status.GetPersonaState()!==7)return;
       if([...runningShortcuts()].some(id=>cacheRead(invisibleKey(current.account,id))===true))return;
       if(current.previous===3)current.status.SetUserAway();
       else current.status.SetUserOnline();
@@ -4332,7 +4353,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(!current||!current.games.size)return;
       const {account,status,games}=current;
       const now=Date.now(),invisible=status.GetPersonaState()===7;
-      if(account!==privacyAccount()||(!invisible&&(current.readyAt||now>=current.deadline))){
+      if(account!==currentSteamAccount()||(!invisible&&(current.readyAt||now>=current.deadline))){
         if([...games.values()].some(game=>!game.started))notify('Launch cancelled. Steam did not confirm Invisible status.');
         clearSession();
         return;
@@ -4365,7 +4386,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       }
     }
     function runGame(...args){
-      const gameId=String(args[0]),account=privacyAccount();
+      const gameId=String(args[0]),account=currentSteamAccount();
       if(!account||!/^\d{1,20}$|^-\d{1,10}$/.test(gameId))return original.apply(this,args);
       const number=BigInt(gameId);
       const id=Number(number>0xffffffffn?number>>32n:number)>>>0;
@@ -4422,7 +4443,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     const available=isShortcutApp(app)&&typeof collections?.BIsHidden==='function'&&typeof collections?.SetAppsAsHidden==='function';
     const [hidden,setHidden]=React.useState(()=>available&&!!collections.BIsHidden(app.appid));
     const [error,setError]=React.useState('');
-    const account=privacyAccount(),key=invisibleKey(account,appid);
+    const account=currentSteamAccount(),key=invisibleKey(account,appid);
     const [invisible,setInvisible]=React.useState(()=>cacheRead(key)===true);
     React.useEffect(()=>{setInvisible(cacheRead(key)===true);},[key]);
     function changeInvisible(value){
@@ -5273,7 +5294,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     if (panels && panels[pluginName]===settingsPanel) delete panels[pluginName];
     settingsPanel=undefined;
   }
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,createShortcutIcons,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);clearTimeout(autoLinkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installPowerMenu().catch(error=>log('Power menu',error));
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
@@ -5339,8 +5360,6 @@ function startStoreLibrary({
   function savedInstallPath(){try{return String(localStorage.getItem(installPathKey)||configuredInstallPath||defaultInstallPath).trim();}catch{return configuredInstallPath||defaultInstallPath;}}
   const libraryCache=window.PhalkNonSteamLibrary.createLibraryCache(source,accountId);
   const installedPaths=libraryCache.paths;
-  const icons=window.PhalkNonSteamLibrary.createShortcutIcons(source,accountId,appIds,readShortcut,rpc);
-  let iconAccount;
   const jobListeners = new Set();
   function byId(id){
     if(libraryCache.restore()){
@@ -5774,8 +5793,6 @@ function startStoreLibrary({
       .map(game=>[game.app_name,game.install_path])),games);
     refreshSteam();
     await discoverShortcuts();
-    icons.check().catch(reportError);
-
     refreshSteam();return games;
   }
   function waitForShortcut(id,timeout=1500){
@@ -5805,6 +5822,7 @@ function startStoreLibrary({
       }
     }
     appIds.set(game.app_name,id);
+    window.PhalkNonSteamLibrary.setStoreShortcutIcon(id,source);
     await updateShortcut(id,game,launch,true);
     return id;
   }
@@ -5817,7 +5835,6 @@ function startStoreLibrary({
     if(conhost)apps.SetShortcutExe?.(id,conhost);
     apps.SetShortcutStartDir?.(id,game.installed?game.install_path||'':'');
     await window.PhalkNonSteamLibrary.writeLaunch(id,game.app_name,args,readShortcut,isNew);
-    await icons.apply(game.app_name,id,launch,isNew);
   }
   async function addAll(){
     if(addAllRunning)throw Error(storeName+' library synchronization is already running.');
@@ -5836,7 +5853,7 @@ function startStoreLibrary({
             continue;
           }
         }
-        if(appIds.has(game.app_name))icons.forget(appIds.get(game.app_name));
+        if(appIds.has(game.app_name))window.PhalkNonSteamLibrary.setStoreShortcutIcon(appIds.get(game.app_name));
         appIds.delete(game.app_name);
         if(await createStoreShortcut(game,launch))added++;
       }
@@ -5900,7 +5917,7 @@ function startStoreLibrary({
     let removed=0;
     for(const id of ids){
       await Promise.resolve(apps.RemoveShortcut(id));
-      icons.forget(id);
+      window.PhalkNonSteamLibrary.setStoreShortcutIcon(id);
       removed++;
       if(removed%25===0)await new Promise(resolve=>setTimeout(resolve,50));
     }
@@ -6103,10 +6120,6 @@ function startStoreLibrary({
     if(stopped||!appIds.size)return;
     const user=accountId();
     if(!user){startTimer=setTimeout(loadInstalledState,1000);return;}
-    if(iconAccount!==user&&typeof window.SteamClient?.Apps?.SetShortcutIcon==='function'){
-      iconAccount=user;
-      icons.check().catch(reportError);
-    }
     if(starting||['running','paused'].includes(lastJob?.state)){
       startTimer=setTimeout(loadInstalledState,5000);
       return;

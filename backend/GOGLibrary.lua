@@ -809,9 +809,8 @@ local function storeAction(account, action, requestValue)
   elseif action == 'launcher' then
     local executable = powershell
     local systemRoot = os.getenv('SystemRoot') or 'C:\\Windows'
-    local icon = fs.join(require('millennium').steam_path(), 'millennium', 'plugins', 'PhalkNonSteamLibrary', 'backend', 'assets', 'gog.png')
     if not utils.write_file(scriptPath, launcher) then return {error='Could not update GOG launcher.'} end
-    return { executable = executable, conhost = fs.join(systemRoot, 'System32', 'conhost.exe'), script = scriptPath, icon = fs.is_file(icon) and icon or '' }
+    return { executable = executable, conhost = fs.join(systemRoot, 'System32', 'conhost.exe'), script = scriptPath }
   elseif action == 'save-settings' then
     local path = tostring(requestValue.install_path or '')
     local executable = tostring(requestValue.gogdl_path or '')

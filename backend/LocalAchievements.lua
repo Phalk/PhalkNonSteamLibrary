@@ -545,6 +545,8 @@ local frontend = [==========[
     const appid=Number(id)>>>0;
     const store=window.appStore;
     const app=store?.GetAppOverviewByAppID?.(appid)||store?.m_mapApps?.get(appid)||store?.m_mapApps?.get(appid|0);
+    const storeIcon=storeShortcutIcon(app);
+    if(storeIcon)return storeIcon;
     const raw=app?.icon_data, format=app?.icon_data_format;
     const cached=iconCache.get(appid);
     if(cached && cached.raw===raw && cached.format===format && cached.url)return cached.url;

@@ -546,11 +546,9 @@ local function storeAction(account, action, requestValue)
       autoAddNewGames = settings.autoAddNewGames == true }
   elseif action == 'launcher' then
     local executable = legendaryPath
-    local steamPath = require('millennium').steam_path()
-    local icon = fs.join(steamPath, 'millennium', 'plugins', 'PhalkNonSteamLibrary', 'backend', 'assets', 'epic-games.png')
     if not utils.write_file(launchScriptPath,epicLaunchScript) then return {error='Could not prepare the Epic launcher.'} end
     local systemRoot = os.getenv('SystemRoot') or 'C:\\Windows'
-    return { executable = executable, powershell = fs.join(systemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe'), conhost = fs.join(systemRoot, 'System32', 'conhost.exe'), script = launchScriptPath, icon = fs.is_file(icon) and icon or '' }
+    return { executable = executable, powershell = fs.join(systemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe'), conhost = fs.join(systemRoot, 'System32', 'conhost.exe'), script = launchScriptPath }
   elseif action == 'save-settings' then
     local path = tostring(requestValue.install_path or '')
     local executable = tostring(requestValue.legendary_path or '')

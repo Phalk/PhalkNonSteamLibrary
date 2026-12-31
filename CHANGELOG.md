@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.8
+
+- Fixed missing Epic and GOG icons. Steam now shows the store logo for shortcuts without a custom icon.
+
 ## 0.3.7
 
 - Fixed **Add all** failing on the first Epic library import. The plugin now verifies and finishes installing Legendary before adding your games.
