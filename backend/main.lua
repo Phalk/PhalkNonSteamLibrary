@@ -15,7 +15,16 @@ do
 end
 
 return {
-  on_load = function() millennium.ready() end,
+  on_load = function()
+    pcall(function()
+      local config = require('phalk_config')
+      local process = require('phalk_process')
+      for _, name in ipairs({'EpicGames', 'GOG'}) do
+        pcall(process.cleanStoreLogs, config.path(name))
+      end
+    end)
+    millennium.ready()
+  end,
   on_frontend_loaded = function() end,
   on_unload = function()
     ShutdownSteamGridDB()

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+- Epic Games and GOG downloads now show their percentage and real-time download speed directly in Steam's native interface, on desktop and in Big Picture.
+- Improved download process management. Pausing, resuming and cancelling now handle the entire downloader process tree.
+- Windows now automatically terminates managed downloader processes if the plugin's backend process exits unexpectedly, preventing orphaned workers.
+- You can safely uninstall a paused installation or update. The downloader and its workers are stopped before any files are removed.
+- Reduced diagnostic log storage by rotating large logs, removing old downloader logs and preventing duplicate update result messages.
+
 ## 0.3.10
 
 - Fixed Epic and GOG installation progress not updating while staying on the game page. Steam now receives progress updates without requiring you to switch games.

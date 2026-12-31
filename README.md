@@ -14,6 +14,7 @@ The plugin reads achievement progress from local files, syncs progress from Retr
 - **Sync RetroAchievements** progress for classic games in your Steam library.
 - **Manage Epic Games and GOG libraries in Steam.** Import both collections, including games you haven't installed, and automatically add new purchases and freebies.
 - **Install, launch, update and uninstall games** from either store. Set launch parameters and pause, resume or cancel downloads in Steam.
+- **See live download progress and speed** in Steam's native interface, on desktop and in Big Picture.
 - **View Epic Games and GOG achievements** alongside your other games in Steam.
 - **Get Steam notifications** for new achievements from local files, RetroAchievements, Epic Games and GOG.
 - **Track achievements by hand** when automatic tracking is unavailable.
@@ -76,7 +77,11 @@ In **GOG Library**, turn on **Import hidden GOG games** to include them in new i
 
 You can import an existing installation and play without downloading the game again. If the plugin misses it, choose **Import Installed Game [Phalk NSL]** from the game's menu and select its folder.
 
-For a new installation, open the game's page in Steam to check the required disk space and start the download. You can pause, resume or cancel downloads, check for updates and uninstall games from Steam. Use **Game launch parameters** in the game's properties to pass options to the game when it starts.
+For a new installation, open the game's page in Steam to check the required disk space and start the download. Steam shows **Preparing to download...** while the downloader is getting ready, followed by the current percentage and download speed.
+
+You can pause, resume or cancel downloads, check for updates and uninstall games from Steam. Paused downloads retain their percentage and hide the download speed. You can also uninstall a partially downloaded game while it is paused.
+
+Use **Game launch parameters** in the game's properties to pass options to the game when it starts.
 
 For supported games, the page also shows the hours you played and the achievements you earned before adding the game to Steam.
 
@@ -194,7 +199,11 @@ The plugin can download the Windows tools it needs or use configured executable 
 - [Legendary](https://github.com/legendary-gl/legendary) handles Epic Games installations, updates, launches and removals.
 - [heroic-gogdl](https://github.com/Heroic-Games-Launcher/heroic-gogdl) handles GOG downloads and launches. [Comet](https://github.com/imLinguin/comet) provides GOG Galaxy services.
 
-Pausing a download suspends the downloader and its worker processes. Resume lets those same processes continue. Keep Steam and the plugin running while the download is paused.
+Installation and update progress comes directly from the downloader. Download speed reflects the reported network transfer rate rather than decompression or disk activity. Steam formats the speed using its own download unit preferences.
+
+Download operations use Windows Job Objects to manage the downloader and its worker processes together. Pausing suspends those processes, resuming lets them continue, and cancelling terminates the process tree. Windows also terminates managed workers if the backend process exits unexpectedly.
+
+Keep Steam and the plugin running while the download is paused.
 
 ### Cloud saves
 
@@ -213,6 +222,8 @@ Big Picture exposes plugin settings through **Nate's Plugins Hub** and per-game 
 ### Maintenance
 
 **Maintenance → Clean Up** clears cached library data, including achievement results, artwork lookups, icons, controller details and playtime data. The plugin rebuilds the cache as you browse and keeps your settings, connected accounts and game links.
+
+Diagnostic logs rotate at 5 MiB, retaining up to two previous copies. Update results are logged once per operation. At startup, the plugin also removes recognized Epic and GOG tool logs older than seven days, skipping files that are still in use.
 
 ## Acknowledgements
 

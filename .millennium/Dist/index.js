@@ -2484,6 +2484,115 @@ const PluginEntryPointMain = () => ({default: function start() {
       }
     }
   }
+  let nativeDownloadFormatter,downloadFormatterPending;
+  function isDownloadFormatter(value){
+    if(typeof value!=='function')return false;
+    const code=String(value);
+    return ['bUseBinary1K','bValueIsRate','bValueIsInBytes',
+      'nMinimumDigitsAfterDecimal'].every(key=>code.includes(key));
+  }
+  function loadDownloadFormatter(){
+    if(nativeDownloadFormatter||downloadFormatterPending||stopped)return;
+    downloadFormatterPending=(async()=>{
+      const api=window.MILLENNIUM_API;
+      try{
+        const found=api?.findModuleExport?.(isDownloadFormatter);
+        if(isDownloadFormatter(found)){nativeDownloadFormatter=found;return;}
+      }catch{}
+      const {urls}=steamModules();
+      // Prefer the known module, but discover by signature after Steam updates.
+      const candidates=urls.slice().sort((a,b)=>
+        Number(b.includes('chunk~b980797e15.js'))-
+        Number(a.includes('chunk~b980797e15.js')));
+      for(const url of candidates){
+        if(stopped)return;
+        try{
+          const response=await fetch(url);
+          if(!response.ok)continue;
+          const code=await response.text();
+          if(!code.includes('nMinimumDigitsAfterDecimal')||
+             !code.includes('bValueIsRate'))continue;
+          const module=await import(url);
+          const found=Object.values(module).find(isDownloadFormatter);
+          if(found){nativeDownloadFormatter=found;return;}
+        }catch{}
+      }
+    })();
+  }
+  function formatDownloadSpeed(bytes){
+    if(!Number.isFinite(bytes)||bytes<0)return '';
+    if(!nativeDownloadFormatter){loadDownloadFormatter();return '';}
+    try{
+      const bits=!!window.settingsStore?.GetClientSetting?.('download_rate_bits_per_s')?.[0];
+      return nativeDownloadFormatter(bytes*(bits?8:1),{
+        nDigitsAfterDecimal:1,bUseBinary1K:false,
+        bValueIsInBytes:!bits,bValueIsRate:true
+      });
+    }catch{return '';}
+  }
+  const downloadListTypes=new WeakMap();
+  function downloadListType(type,props){
+    if(typeof type!=='function'||!props?.item||typeof props.strName!=='string')return type;
+    if(downloadListTypes.has(type))return downloadListTypes.get(type);
+    const code=String(type);
+    if(!code.includes('nNetworkBytesPerSecond')||
+       !code.includes('#DisplayStatus_Percent_Fmt')){
+      downloadListTypes.set(type,type);
+      return type;
+    }
+    function DownloadListStatus(props){
+      const result=type(props);
+      if(stopped||!props.item?.BIsSelectedClientLocal?.())return result;
+      const id=Number(props.item.appid)>>>0;
+      const items=window.downloadsStore?.m_DownloadItems?.get('0')||[];
+      const job=items.find(item=>item.phalkDownloadSource&&
+        (Number(item.appid)>>>0)===id);
+      if(!job?.active||job.paused||!job.phalkDownloadSpeed)return result;
+      if(typeof result?.props?.status!=='string')return result;
+      const speed=formatDownloadSpeed(job.phalkDownloadSpeed);
+      if(!speed)return result;
+      return window.SP_REACT.cloneElement(result,{
+        status:result.props.status+' ('+speed+')'
+      });
+    }
+    downloadListTypes.set(type,DownloadListStatus);
+    return DownloadListStatus;
+  }
+  const downloadDetailsPrototypes=new Map();
+  function restoreDownloadDetails(){
+    for(const [proto,patch] of downloadDetailsPrototypes){
+      if(proto.GetDetailsText===patch.wrapped)proto.GetDetailsText=patch.original;
+    }
+    downloadDetailsPrototypes.clear();
+  }
+  function patchDownloadDetails(component){
+    const proto=Object.getPrototypeOf(component);
+    if(!proto||downloadDetailsPrototypes.has(proto)||typeof proto.GetDetailsText!=='function')return;
+    const original=proto.GetDetailsText;
+    const wrapped=function(...args){
+      const overview=this.props?.overview;
+      if(!stopped&&overview?.BIsSelectedClientLocal?.()&&!this.props?.strGameActionDetailsOverride&&!this.state?.unGameActionID){
+        const id=Number(overview.appid)>>>0;
+        if(window.PhalkGOG?.isPreparingDownload?.(id)||
+           window.PhalkEpicGames?.isPreparingDownload?.(id)){
+          return 'Preparing to download...';
+        }
+        const items=window.downloadsStore?.m_DownloadItems?.get('0')||[];
+        const job=items.find(item=>item.phalkDownloadSource&&(Number(item.appid)>>>0)===id);
+        if(job&&(job.active||job.paused)){
+          const percent=Number(job.overall_percent_complete);
+          if(Number.isFinite(percent)){
+            const text=Math.trunc(Math.max(0,Math.min(100,percent)))+'%';
+            const speed=job.active&&!job.paused?formatDownloadSpeed(job.phalkDownloadSpeed):'';
+            return speed?text+' ('+speed+')':text;
+          }
+        }
+      }
+      return original.apply(this,args);
+    };
+    proto.GetDetailsText=wrapped;
+    downloadDetailsPrototypes.set(proto,{original,wrapped});
+  }
   function refreshPlayBar(id,syncOverview){
     if(id==null||stopped)return;
     const key=Number(id)>>>0;
@@ -2500,6 +2609,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       const overview=props?.overview;
       if((Number(overview?.appid??props?.details?.unAppID??props?.appid)>>>0)!==key)continue;
       components.add(component);
+      if(status)patchDownloadDetails(component);
       if(overview)syncOverview?.(overview);
       component.forceUpdate();
     }
@@ -4958,6 +5068,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       return addGameAnchorMatches.get(type);
     };
     const render=(original)=>function(type,props,...args){
+      if(!stopped&&props?.item&&typeof props.strName==='string')type=downloadListType(type,props);
       if(!stopped&&isAddGameSubmenu(type))type=wrapAddGameSubmenu(type);
       if(!stopped&&props?.details)type=cloudStatusRow(type,props.details);
       if(!stopped&&type==='span'&&window.SteamUIStore?.MainInstanceUIMode===4)props=bigPictureCloudLabel(props);
@@ -5275,7 +5386,7 @@ const PluginEntryPointMain = () => ({default: function start() {
 // ================================================================
 // BEGIN: PhalkLibrary / Startup and cleanup
 // ================================================================
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;restoreDownloadDetails();stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installPowerMenu().catch(error=>log('Power menu',error));
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
@@ -6061,6 +6172,8 @@ function startStoreLibrary({
     const job=lastJob,id=job&&appIds.get(job.app_name);
     if(id===undefined||!['running','paused'].includes(job.state)||job.stage!=='game'||job.action==='uninstall')return;
     return {appid:id,phalkDownloadName:job.app_name,phalkDownloadSource:source,overall_percent_complete:job.progress||0,
+        phalkDownloadSpeed:job.state==='running'&&Number.isFinite(job.download_speed)
+          ?Math.round(job.download_speed*1048576):undefined,
         active:job.state==='running',paused:job.state==='paused',completed:false,queue_index:0,
         deferred_time:0,completed_time:0,buildid:0,target_buildid:1,update_result:0,update_error:'',
         // Steam indexes Content, Workshop and Shader even when only Content is active.
@@ -6479,6 +6592,15 @@ function startStoreLibrary({
     return removed;
   }
   let starting=false;
+  function isPreparingDownload(id){
+    if(stopped)return false;
+    const job=starting||lastJob;
+    if(!job||job.state!=='running'||
+       !['install','update'].includes(job.action)||
+       job.stage==='game')return false;
+    const appId=appIds.get(job.app_name);
+    return appId!==undefined&&(Number(appId)>>>0)===(Number(id)>>>0);
+  }
   function reportError(error){
     console.warn('[Phalk '+collectionName+']',error);
     for(const listener of jobListeners)listener(error.message||String(error));
@@ -6486,7 +6608,8 @@ function startStoreLibrary({
   function publishJob(job){
     if(stopped||!job)return;
     const changed=lastJob?.app_name!==job.app_name||lastJob?.action!==job.action||
-      lastJob?.state!==job.state||lastJob?.stage!==job.stage||lastJob?.progress!==job.progress;
+      lastJob?.state!==job.state||lastJob?.stage!==job.stage||lastJob?.progress!==job.progress||
+      lastJob?.download_speed!==job.download_speed;
     lastJob=job;
     const name=job.app_name;
     const game=games.find(row=>row.app_name===name);
@@ -6703,7 +6826,7 @@ function startStoreLibrary({
     if(appIds.size){patchUndo.push(libraryCache.hydrateSteam(appIds,refreshSteam));loadInstalledState();}
     loadAutoAddPreference();
   }
-  window[globalName]={refresh:reload,addAll,removeAll,installState,...cloudControls,detectExistingInstall,importDetectedGame,shortcutId:name=>appIds.get(name),readShortcut,installSizeSource:id=>libraryCache.sizeSource(byId(id)),settingsSection:()=>{ensureSettingsSection();return settingsSection?.()||null;},onDismount(){stopped=true;const downloads=window.downloadsStore?.m_DownloadItems;if(downloads?.set)downloads.set('0',(downloads.get('0')||[]).filter(item=>!appIds.has(item.phalkDownloadName)));clearTimeout(statusTimer);clearTimeout(menuTimer);clearTimeout(settingsTimer);clearTimeout(startTimer);clearTimeout(autoAddLoadTimer);clearTimeout(autoAddTimer);for(const [menu,record] of menuPatches)restoreMenu(menu,record);menuPatches.clear();settingsSection=undefined;for(const undo of patchUndo.reverse())try{undo?.();}catch{};}};
+  window[globalName]={refresh:reload,addAll,removeAll,installState,isPreparingDownload,...cloudControls,detectExistingInstall,importDetectedGame,shortcutId:name=>appIds.get(name),readShortcut,installSizeSource:id=>libraryCache.sizeSource(byId(id)),settingsSection:()=>{ensureSettingsSection();return settingsSection?.()||null;},onDismount(){stopped=true;const downloads=window.downloadsStore?.m_DownloadItems;if(downloads?.set)downloads.set('0',(downloads.get('0')||[]).filter(item=>!appIds.has(item.phalkDownloadName)));clearTimeout(statusTimer);clearTimeout(menuTimer);clearTimeout(settingsTimer);clearTimeout(startTimer);clearTimeout(autoAddLoadTimer);clearTimeout(autoAddTimer);for(const [menu,record] of menuPatches)restoreMenu(menu,record);menuPatches.clear();settingsSection=undefined;for(const undo of patchUndo.reverse())try{undo?.();}catch{};}};
   const core=window.PhalkNonSteamLibrary;
   if(core&&typeof core.onDismount==='function'&&!core[lifecycleKey]){
     const original=core.onDismount;function wrapped(){window[globalName]?.onDismount?.();return original.apply(this,arguments);}

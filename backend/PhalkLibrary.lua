@@ -26,8 +26,95 @@ intptr_t ShellExecuteW(void*, const unsigned short*, const unsigned short*, cons
 int MoveFileExW(const unsigned short*, const unsigned short*, unsigned long);
 unsigned long SearchPathW(const unsigned short*, const unsigned short*, const unsigned short*, unsigned long, unsigned short*, unsigned short**);
 ]]
+ffi.cdef[[
+typedef struct {
+  int64_t PerProcessUserTimeLimit;
+  int64_t PerJobUserTimeLimit;
+  unsigned long LimitFlags;
+  size_t MinimumWorkingSetSize;
+  size_t MaximumWorkingSetSize;
+  unsigned long ActiveProcessLimit;
+  uintptr_t Affinity;
+  unsigned long PriorityClass;
+  unsigned long SchedulingClass;
+} PHALK_JOB_BASIC_LIMIT;
+
+typedef struct {
+  uint64_t ReadOperationCount;
+  uint64_t WriteOperationCount;
+  uint64_t OtherOperationCount;
+  uint64_t ReadTransferCount;
+  uint64_t WriteTransferCount;
+  uint64_t OtherTransferCount;
+} PHALK_JOB_IO;
+
+typedef struct {
+  PHALK_JOB_BASIC_LIMIT BasicLimitInformation;
+  PHALK_JOB_IO IoInfo;
+  size_t ProcessMemoryLimit;
+  size_t JobMemoryLimit;
+  size_t PeakProcessMemoryUsed;
+  size_t PeakJobMemoryUsed;
+} PHALK_JOB_EXTENDED_LIMIT;
+
+void* CreateJobObjectW(void*, const unsigned short*);
+int SetInformationJobObject(void*, int, void*, unsigned long);
+int AssignProcessToJobObject(void*, void*);
+int TerminateJobObject(void*, unsigned int);
+int QueryInformationJobObject(void*, int, void*, unsigned long, unsigned long*);
+unsigned long ResumeThread(void*);
+void Sleep(unsigned long);
+typedef struct {
+  int64_t TotalUserTime;
+  int64_t TotalKernelTime;
+  int64_t ThisPeriodTotalUserTime;
+  int64_t ThisPeriodTotalKernelTime;
+  unsigned long TotalPageFaultCount;
+  unsigned long TotalProcesses;
+  unsigned long ActiveProcesses;
+  unsigned long TotalTerminatedProcesses;
+} PHALK_JOB_ACCOUNTING;
+]]
 local k = ffi.load('kernel32')
 local M = {}
+local managedJobs = {}
+local paused = {}
+
+local function activeProcesses(job)
+  local info = ffi.new('PHALK_JOB_ACCOUNTING')
+  if k.QueryInformationJobObject(job, 1, info, ffi.sizeof(info), nil) == 0 then
+    return nil, 'Cannot query downloader job: ' .. tonumber(k.GetLastError())
+  end
+  return tonumber(info.ActiveProcesses)
+end
+
+local function closePausedHandles(handle)
+  for _, h in ipairs(paused[handle] or {}) do k.CloseHandle(h) end
+  paused[handle] = nil
+end
+
+local function createManagedJob()
+  local job = k.CreateJobObjectW(nil, nil)
+  if job == nil then
+    return nil, 'Cannot create downloader job: ' .. tonumber(k.GetLastError())
+  end
+  local limits = ffi.new('PHALK_JOB_EXTENDED_LIMIT')
+  limits.BasicLimitInformation.LimitFlags = 0x2000
+  if k.SetInformationJobObject(job, 9, limits, ffi.sizeof(limits)) == 0 then
+    local err = tonumber(k.GetLastError())
+    k.CloseHandle(job)
+    return nil, 'Cannot configure downloader job: ' .. err
+  end
+  return job
+end
+
+local function closeManagedJob(handle)
+  local job = managedJobs[handle]
+  if job then
+    k.CloseHandle(job)
+    managedJobs[handle] = nil
+  end
+end
 
 local function wide(s)
   s = tostring(s or '')
@@ -55,7 +142,7 @@ function M.openAchievementFile(path)
   return tonumber(shell.ShellExecuteW(nil, nil, wide(exe), wide(args), nil, 1)) > 32
 end
 
-function M.spawn(executable, args, log)
+function M.spawn(executable, args, log, managed)
   local security = ffi.new('PHALK_SECURITY'); security.length = ffi.sizeof(security); security.inherit = 1
   local output = k.CreateFileW(wide(log), 0x40000000, 3, security, 2, 0x80, nil)
   if output == ffi.cast('void*', -1) then return nil, 'Cannot create process log' end
@@ -65,31 +152,87 @@ function M.spawn(executable, args, log)
   local parts = {quote(executable)}
   for _, value in ipairs(args) do parts[#parts + 1] = quote(value) end
   local command = wide(table.concat(parts, ' '))
-  local ok = k.CreateProcessW(wide(executable), command, nil, nil, 1, 0x08000000, nil, nil, startup, info)
+  local job
+  if managed then
+    local err
+    job, err = createManagedJob()
+    if not job then
+      k.CloseHandle(output)
+      return nil, err
+    end
+  end
+  local flags = managed and 0x08000004 or 0x08000000
+  local ok = k.CreateProcessW(wide(executable), command, nil, nil, 1, flags, nil, nil, startup, info)
+  local createError = ok == 0 and tonumber(k.GetLastError()) or nil
   k.CloseHandle(output)
-  if ok == 0 then return nil, 'Could not start executable' end
+  if ok == 0 then
+    local err = createError
+    if job then k.CloseHandle(job) end
+    return nil, 'Could not start executable: ' .. err
+  end
+  if job then
+    if k.AssignProcessToJobObject(job, info.process) == 0 then
+      local err = tonumber(k.GetLastError())
+      k.TerminateProcess(info.process, 1)
+      k.CloseHandle(info.thread)
+      k.CloseHandle(info.process)
+      k.CloseHandle(job)
+      return nil, 'Cannot isolate downloader process: ' .. err
+    end
+    if tonumber(k.ResumeThread(info.thread)) == 4294967295 then
+      local err = tonumber(k.GetLastError())
+      k.CloseHandle(job)
+      k.CloseHandle(info.thread)
+      k.CloseHandle(info.process)
+      return nil, 'Cannot resume downloader process: ' .. err
+    end
+  end
   k.CloseHandle(info.thread)
-  return info.process
+  local handle = info.process
+  if job then managedJobs[handle] = job end
+  return handle
 end
 
 function M.poll(handle)
+  if k.WaitForSingleObject(handle, 0) == 258 then return nil end
   local code = ffi.new('unsigned long[1]')
-  if k.GetExitCodeProcess(handle, code) == 0 then k.CloseHandle(handle); return false, 'Cannot read process status' end
-  if tonumber(code[0]) == 259 then return nil end
+  if k.GetExitCodeProcess(handle, code) == 0 then
+    closeManagedJob(handle)
+    closePausedHandles(handle)
+    k.CloseHandle(handle)
+    return false, 'Cannot read process status'
+  end
+  local job = managedJobs[handle]
+  if job then
+    local count, err = activeProcesses(job)
+    if count == nil then
+      closeManagedJob(handle)
+      closePausedHandles(handle)
+      k.CloseHandle(handle)
+      return false, err
+    end
+    if count > 0 then return nil end
+  end
+  closeManagedJob(handle)
+  closePausedHandles(handle)
   k.CloseHandle(handle)
   return tonumber(code[0]) == 0, tonumber(code[0])
 end
 
 function M.abort(handle)
-  k.TerminateProcess(handle, 1)
+  if managedJobs[handle] then
+    closeManagedJob(handle)
+  else
+    k.TerminateProcess(handle, 1)
+  end
   k.WaitForSingleObject(handle, 250)
+  closePausedHandles(handle)
   k.CloseHandle(handle)
 end
 
 function M.wait(handle, timeout)
   if k.WaitForSingleObject(handle, timeout) ~= 0 then
-    k.TerminateProcess(handle, 1)
-    k.CloseHandle(handle)
+    M.abort(handle)
     return false
   end
   return M.poll(handle)
@@ -106,10 +249,96 @@ int Process32Next(void*, PHALK_PROCESS_ENTRY*);
 long NtSuspendProcess(void*);
 long NtResumeProcess(void*);
 ]]
+ffi.cdef[[
+int IsProcessInJob(void*, void*, int*);
+typedef struct {
+  unsigned long NumberOfAssignedProcesses;
+  unsigned long NumberOfProcessIdsInList;
+  uintptr_t ProcessIdList[?];
+} PHALK_JOB_PID_LIST;
+]]
 local nt = ffi.load('ntdll')
-local paused = {}
+
+local function jobMembers(job)
+  local capacity = 32
+  while capacity <= 8192 do
+    local list = ffi.new('PHALK_JOB_PID_LIST', capacity)
+    if k.QueryInformationJobObject(job, 3, list, ffi.sizeof(list), nil) ~= 0 then
+      local ids = {}
+      for i = 0, tonumber(list.NumberOfProcessIdsInList) - 1 do
+        ids[#ids + 1] = tonumber(list.ProcessIdList[i])
+      end
+      return ids
+    end
+    local err = tonumber(k.GetLastError())
+    if err ~= 234 then return nil, 'Cannot enumerate downloader job: ' .. err end
+    capacity = math.max(capacity * 2, tonumber(list.NumberOfAssignedProcesses))
+  end
+  return nil, 'Downloader job contains too many processes.'
+end
+
+local function pauseManaged(handle, job)
+  local handles, suspended = {}, {}
+  paused[handle] = handles
+
+  local function rollback(err)
+    local ok = M.resume(handle)
+    if not ok then
+      -- Retain the handles if recovery fails; cancellation remains available.
+      k.TerminateJobObject(job, 1)
+      return nil, err .. ' Recovery failed; downloader termination requested.'
+    end
+    return nil, err
+  end
+
+  local root = tonumber(k.GetProcessId(handle))
+  for attempt = 1, 16 do
+    local ids, err = jobMembers(job)
+    if not ids then return rollback(err) end
+    table.sort(ids, function(a, b)
+      if a == root then return b ~= root end
+      if b == root then return false end
+      return a < b
+    end)
+    local added = false
+    for _, pid in ipairs(ids) do
+      if not suspended[pid] then
+        local h = k.OpenProcess(0x101800, 0, pid)
+        if h ~= nil then
+          local member = ffi.new('int[1]')
+          if k.IsProcessInJob(h, job, member) == 0 then
+            k.CloseHandle(h)
+            return rollback('Cannot verify downloader worker membership.')
+          elseif member[0] == 0 or k.WaitForSingleObject(h, 0) == 0 then
+            k.CloseHandle(h)
+          elseif nt.NtSuspendProcess(h) == 0 then
+            handles[#handles + 1] = h
+            suspended[pid] = true
+            added = true
+          else
+            local exited = k.WaitForSingleObject(h, 0) == 0
+            k.CloseHandle(h)
+            if not exited then return rollback('Cannot suspend downloader worker.') end
+          end
+        end
+      end
+    end
+    local remaining, queryError = jobMembers(job)
+    if not remaining then return rollback(queryError) end
+    local complete = #remaining > 0
+    for _, pid in ipairs(remaining) do
+      if not suspended[pid] then complete = false; break end
+    end
+    if complete and not added then return true end
+    if #remaining == 0 then return rollback('Downloader has already exited.') end
+  end
+  return rollback('Could not suspend all downloader workers.')
+end
+
 function M.pause(handle)
   if paused[handle] then return true end
+  local job = managedJobs[handle]
+  if job then return pauseManaged(handle, job) end
   local root = tonumber(k.GetProcessId(handle))
   local snapshot = k.CreateToolhelp32Snapshot(2, 0)
   if snapshot == ffi.cast('void*', -1) then return nil, 'Cannot enumerate download workers' end
@@ -138,11 +367,50 @@ end
 function M.resume(handle)
   local handles=paused[handle]
   if not handles then return true end
-  for _, h in ipairs(handles) do nt.NtResumeProcess(h); k.CloseHandle(h) end
+  if managedJobs[handle] then
+    local failed = {}
+    -- Resume children before the main downloader.
+    for i = #handles, 1, -1 do
+      local h = handles[i]
+      if k.WaitForSingleObject(h, 0) == 0 or nt.NtResumeProcess(h) == 0 then
+        k.CloseHandle(h)
+      else
+        failed[#failed + 1] = h
+      end
+    end
+    if #failed > 0 then
+      paused[handle] = failed
+      return nil, 'Cannot resume all downloader workers. Retry or cancel the download.'
+    end
+  else
+    for _, h in ipairs(handles) do nt.NtResumeProcess(h); k.CloseHandle(h) end
+  end
   paused[handle]=nil
   return true
 end
 function M.terminate(handle)
+  local job = managedJobs[handle]
+  if job then
+    if k.TerminateJobObject(job, 1) == 0 then
+      local err = tonumber(k.GetLastError())
+      if activeProcesses(job) ~= 0 then
+        return nil, 'Cannot terminate downloader job: ' .. err
+      end
+    end
+    -- One bounded wait for the entire tree, not one wait per worker.
+    for attempt = 0, 40 do
+      local count, err = activeProcesses(job)
+      if count == nil then return nil, err end
+      if count == 0 then
+        closePausedHandles(handle)
+        closeManagedJob(handle)
+        k.CloseHandle(handle)
+        return true
+      end
+      if attempt < 40 then k.Sleep(25) end
+    end
+    return nil, 'Downloader processes are still exiting.'
+  end
   if not paused[handle] then
     local ok, err = M.pause(handle)
     if not ok then return nil, err end
@@ -190,6 +458,73 @@ function M.cleanTemporary(directory, id)
     end
   end
   return success
+end
+
+-- Remove only recognized, inactive store logs older than seven days.
+ffi.cdef[[
+void GetSystemTimeAsFileTime(void*);
+int GetFileTime(void*, void*, void*, void*);
+int GetFileInformationByHandleEx(void*, int, void*, unsigned long);
+int SetFileInformationByHandle(void*, int, void*, unsigned long);
+typedef struct {
+  unsigned long attributes;
+  unsigned long reparseTag;
+} PHALK_FILE_ATTRIBUTES;
+]]
+
+local function recognizedLog(name)
+  if name == 'auth.log' or name == 'sha256.log' then return true end
+  for _, prefix in ipairs({
+    'job-', 'size-', 'info-', 'manifest-', 'remove-',
+    'stop-', 'cloud-open-', 'cloud-sync-'
+  }) do
+    if name:sub(1, #prefix) == prefix then
+      local id = name:sub(#prefix + 1):match('^([%w%._%-]+)%.log$')
+      if id and not id:find('..', 1, true) then return true end
+    end
+  end
+  return false
+end
+
+function M.cleanStoreLogs(directory)
+  local fs = require('fs')
+  if not fs.is_directory(directory) then return 0 end
+  local entries = fs.list(directory)
+  if type(entries) ~= 'table' then return 0 end
+
+  local now = ffi.new('uint64_t[1]')
+  k.GetSystemTimeAsFileTime(now)
+  local retention = ffi.new('uint64_t', 7 * 86400 * 10000000)
+  local cutoff = now[0] - retention
+  local removed = 0
+
+  for _, entry in ipairs(entries) do
+    local name = type(entry) == 'table' and entry.name
+    if type(name) == 'string' and recognizedLog(name) then
+      local path = fs.join(directory, name)
+      -- DELETE | FILE_READ_ATTRIBUTES, exclusive sharing,
+      -- OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+      local handle = k.CreateFileW(wide(path), 0x10080, 0,
+        nil, 3, 0x00200000, nil)
+      if handle ~= ffi.cast('void*', -1) then
+        local attributes = ffi.new('PHALK_FILE_ATTRIBUTES')
+        local modified = ffi.new('uint64_t[1]')
+        if k.GetFileInformationByHandleEx(handle, 9,
+            attributes, ffi.sizeof(attributes)) ~= 0 and
+            bit.band(tonumber(attributes.attributes), 0x410) == 0 and
+            k.GetFileTime(handle, nil, nil, modified) ~= 0 and
+            modified[0] > 0 and modified[0] < cutoff then
+          local disposition = ffi.new('int[1]', 1)
+          if k.SetFileInformationByHandle(handle, 4,
+              disposition, ffi.sizeof(disposition)) ~= 0 then
+            removed = removed + 1
+          end
+        end
+        k.CloseHandle(handle)
+      end
+    end
+  end
+  return removed
 end
 
 function M.move(source, destination)
@@ -349,6 +684,35 @@ function M.ensure()
   if not fs.is_directory(M.dir) then fs.create_directories(M.dir) end
 end
 function M.path(name) return fs.join(M.dir,name) end
+
+local diagnosticLimit = 5 * 1024 * 1024
+
+local function rotateDiagnostic(path)
+  local previous, oldest = path .. '.1', path .. '.2'
+  if fs.is_file(oldest) and not os.remove(oldest) then return false end
+  if fs.is_file(previous) and not os.rename(previous, oldest) then return false end
+  return os.rename(path, previous) ~= nil
+end
+
+function M.log(message)
+  pcall(function()
+    M.ensure()
+    local path = M.path('diagnostic.log')
+    local line = os.date('%Y-%m-%d %H:%M:%S ') .. tostring(message) .. '\n'
+    local file = io.open(path, 'ab')
+    if not file then return end
+    local size = file:seek('end')
+    if size and size > 0 and size + #line > diagnosticLimit then
+      file:close()
+      if not rotateDiagnostic(path) then return end
+      file = io.open(path, 'ab')
+      if not file then return end
+    end
+    file:write(line)
+    file:close()
+  end)
+end
+
 function M.validAccount(value)
   return type(value) == 'string' and value:match('^%d+$') ~= nil and #value <= 20
 end
@@ -462,12 +826,13 @@ end
 function M.readTail(path, limit)
   limit = limit or 8192
   local file = io.open(path, 'rb')
-  if not file then return '' end
+  if not file then return '', 0 end
   local size = file:seek('end') or 0
-  file:seek('set', math.max(0, size - limit))
+  local offset = math.max(0, size - limit)
+  file:seek('set', offset)
   local text = file:read(limit) or ''
   file:close()
-  return text
+  return text, offset
 end
 
 function M.safeAppName(name)
@@ -482,6 +847,7 @@ local function publicJob(job)
   if not job then return nil end
   return { action = job.action, app_name = job.app_name, state = job.state,
     progress = job.progress or 0, error = job.error, exit_code = job.exit_code,
+    download_speed = job.state == 'running' and job.stage == 'game' and job.download_speed or nil,
     stage = job.stage, install_path = job.install_path, current = job.current }
 end
 
@@ -519,7 +885,7 @@ function M.sizeLookup(spawnStage, readTail, sizeOf)
   local jobs = {}
   local function stop()
     for name, job in pairs(jobs) do
-      process.terminate(job.handle)
+      process.abort(job.handle)
       jobs[name] = nil
     end
   end
@@ -536,7 +902,8 @@ function M.sizeLookup(spawnStage, readTail, sizeOf)
     local done = process.poll(job.handle)
     if done == nil then
       if os.time() - job.started < 45 then return {pending=true} end
-      process.terminate(job.handle)
+      local stopped, err = process.terminate(job.handle)
+      if not stopped then return {error=err} end
       jobs[name] = nil
       return {error='Install size lookup timed out.'}
     end
@@ -553,9 +920,10 @@ end
 
 function M.spawnStage(root, job, stage, executable, args, tag)
   local log = fs.join(root, tag .. '.log')
-  local handle, err = process.spawn(executable, args, log)
+  local handle, err = process.spawn(executable, args, log, true)
   if not handle then return nil, err end
   job.stage, job.handle, job.log = stage, handle, log
+  job.download_speed, job.speed_sample, job.speed_sample_at = nil, nil, nil
   job.started = os.time()
   return true
 end
@@ -724,12 +1092,34 @@ local function pollJob(store)
   local done, code = process.poll(job.handle)
   if done == nil then
     if job.stage == 'game' then
-      for percent in M.readTail(job.log):gmatch(store.progressPattern) do
+      local tail, offset = M.readTail(job.log)
+      for percent in tail:gmatch(store.progressPattern) do
         job.progress = math.min(100, tonumber(percent) or job.progress)
       end
+      -- Track the absolute position of the latest raw network speed sample.
+      local speed, sample
+      local cursor = 1
+      while true do
+        local first, last, value = tail:find('Download%s*%-%s*([%d.]+)%s+MiB/s%s*%(raw%)', cursor)
+        if not first then break end
+        speed, sample = tonumber(value), offset + last
+        cursor = last + 1
+      end
+      local now = os.time()
+      if speed and sample ~= job.speed_sample then
+        job.speed_sample = sample
+        job.speed_sample_at = now
+        job.download_speed = speed
+      elseif not speed or not job.speed_sample_at or now - job.speed_sample_at >= 10 then
+        job.download_speed = nil
+      end
     elseif os.time() - job.started > 90 then
-      process.terminate(job.handle)
-      job.handle, job.state, job.error = nil, 'error', store.tools .. ' preparation timed out.'
+      local stopped, err = process.terminate(job.handle)
+      if stopped then
+        job.handle, job.state, job.error = nil, 'error', store.tools .. ' preparation timed out.'
+      else
+        job.error = err
+      end
     end
     return job
   end
@@ -748,13 +1138,7 @@ local function pollJob(store)
 end
 
 function M.logUpdate(store, message)
-  pcall(function()
-    config.ensure()
-    local file = io.open(config.path('diagnostic.log'), 'a')
-    if not file then return end
-    file:write(os.date('%Y-%m-%d %H:%M:%S '), store.name, ' update: ', (message:gsub('[%c]', ' ')), '\n')
-    file:close()
-  end)
+  config.log(store.name .. ' update: ' .. (message:gsub('[%c]', ' ')))
 end
 
 function M.rpc(store, payload, specific)
@@ -802,12 +1186,16 @@ function M.rpc(store, payload, specific)
     elseif action == 'resume' then
       local job=activeJob
       if not job or job.state ~= 'paused' then return {error='No paused download.'} end
-      process.resume(job.handle); job.state='running'
+      local ok, err = process.resume(job.handle)
+      if not ok then return {error=err} end
+      job.download_speed, job.speed_sample_at = nil, nil
+      job.state='running'
       return {job=publicJob(job)}
     elseif action == 'cancel' then
       local job = activeJob
       if job and (job.state == 'running' or job.state == 'paused') and job.handle then
-        process.terminate(job.handle)
+        local stopped, err = process.terminate(job.handle)
+        if not stopped then return {error=err} end
         job.handle = nil; job.state = 'cancelled'
       end
       return { job = publicJob(job) }
@@ -828,7 +1216,17 @@ function M.rpc(store, payload, specific)
   if action == 'start' and requestValue.operation == 'update' then
     local name = tostring(requestValue.app_name)
     M.logUpdate(store, name .. ' requested; ' .. (result.error or (job and job.state) or 'unavailable'))
-  elseif action == 'poll' and job and job.action == 'update' and job.state ~= 'running' and job.state ~= 'paused' then
+  end
+  local active = store.activeJob
+  if (action == 'start' or action == 'poll' or action == 'cancel')
+      and job and active and job.action == 'update'
+      and active.action == 'update'
+      and active.account == tostring(requestValue.account or '')
+      and active.app_name == job.app_name
+      and active.state == job.state
+      and (job.state == 'done' or job.state == 'error' or job.state == 'cancelled')
+      and not active.terminalLogged then
+    active.terminalLogged = true
     M.logUpdate(store, job.app_name .. ' ' .. job.state .. (job.error and ': ' .. job.error or ''))
   end
   return json.encode(result)
@@ -842,7 +1240,7 @@ function M.shutdown(store, stopSize)
   store.stopHandles = {}
   local activeJob = store.activeJob
   if activeJob and activeJob.handle then
-    pcall(process.terminate, activeJob.handle)
+    process.abort(activeJob.handle)
     activeJob.handle, activeJob.state = nil, 'cancelled'
   end
 end
@@ -1231,13 +1629,7 @@ local logger = require('logger')
 local ok,err=pcall(require('phalk_config').initialize)
 if not ok then logger.warn('Phalk Non-Steam Library configuration initialization failed: '..tostring(err)) end
 local function log(message)
-  pcall(function()
-    local config=require('phalk_config')
-    config.ensure()
-    local path=config.path('diagnostic.log')
-    local file = io.open(path, 'a')
-    if file then file:write(os.date('%Y-%m-%d %H:%M:%S '), message, '\n'); file:close() end
-  end)
+  require('phalk_config').log(message)
 end
 
 function GetSteamLinks() return json.encode(require('links').library()) end
@@ -3663,6 +4055,115 @@ const PluginEntryPointMain = () => ({default: function start() {
       }
     }
   }
+  let nativeDownloadFormatter,downloadFormatterPending;
+  function isDownloadFormatter(value){
+    if(typeof value!=='function')return false;
+    const code=String(value);
+    return ['bUseBinary1K','bValueIsRate','bValueIsInBytes',
+      'nMinimumDigitsAfterDecimal'].every(key=>code.includes(key));
+  }
+  function loadDownloadFormatter(){
+    if(nativeDownloadFormatter||downloadFormatterPending||stopped)return;
+    downloadFormatterPending=(async()=>{
+      const api=window.MILLENNIUM_API;
+      try{
+        const found=api?.findModuleExport?.(isDownloadFormatter);
+        if(isDownloadFormatter(found)){nativeDownloadFormatter=found;return;}
+      }catch{}
+      const {urls}=steamModules();
+      // Prefer the known module, but discover by signature after Steam updates.
+      const candidates=urls.slice().sort((a,b)=>
+        Number(b.includes('chunk~b980797e15.js'))-
+        Number(a.includes('chunk~b980797e15.js')));
+      for(const url of candidates){
+        if(stopped)return;
+        try{
+          const response=await fetch(url);
+          if(!response.ok)continue;
+          const code=await response.text();
+          if(!code.includes('nMinimumDigitsAfterDecimal')||
+             !code.includes('bValueIsRate'))continue;
+          const module=await import(url);
+          const found=Object.values(module).find(isDownloadFormatter);
+          if(found){nativeDownloadFormatter=found;return;}
+        }catch{}
+      }
+    })();
+  }
+  function formatDownloadSpeed(bytes){
+    if(!Number.isFinite(bytes)||bytes<0)return '';
+    if(!nativeDownloadFormatter){loadDownloadFormatter();return '';}
+    try{
+      const bits=!!window.settingsStore?.GetClientSetting?.('download_rate_bits_per_s')?.[0];
+      return nativeDownloadFormatter(bytes*(bits?8:1),{
+        nDigitsAfterDecimal:1,bUseBinary1K:false,
+        bValueIsInBytes:!bits,bValueIsRate:true
+      });
+    }catch{return '';}
+  }
+  const downloadListTypes=new WeakMap();
+  function downloadListType(type,props){
+    if(typeof type!=='function'||!props?.item||typeof props.strName!=='string')return type;
+    if(downloadListTypes.has(type))return downloadListTypes.get(type);
+    const code=String(type);
+    if(!code.includes('nNetworkBytesPerSecond')||
+       !code.includes('#DisplayStatus_Percent_Fmt')){
+      downloadListTypes.set(type,type);
+      return type;
+    }
+    function DownloadListStatus(props){
+      const result=type(props);
+      if(stopped||!props.item?.BIsSelectedClientLocal?.())return result;
+      const id=Number(props.item.appid)>>>0;
+      const items=window.downloadsStore?.m_DownloadItems?.get('0')||[];
+      const job=items.find(item=>item.phalkDownloadSource&&
+        (Number(item.appid)>>>0)===id);
+      if(!job?.active||job.paused||!job.phalkDownloadSpeed)return result;
+      if(typeof result?.props?.status!=='string')return result;
+      const speed=formatDownloadSpeed(job.phalkDownloadSpeed);
+      if(!speed)return result;
+      return window.SP_REACT.cloneElement(result,{
+        status:result.props.status+' ('+speed+')'
+      });
+    }
+    downloadListTypes.set(type,DownloadListStatus);
+    return DownloadListStatus;
+  }
+  const downloadDetailsPrototypes=new Map();
+  function restoreDownloadDetails(){
+    for(const [proto,patch] of downloadDetailsPrototypes){
+      if(proto.GetDetailsText===patch.wrapped)proto.GetDetailsText=patch.original;
+    }
+    downloadDetailsPrototypes.clear();
+  }
+  function patchDownloadDetails(component){
+    const proto=Object.getPrototypeOf(component);
+    if(!proto||downloadDetailsPrototypes.has(proto)||typeof proto.GetDetailsText!=='function')return;
+    const original=proto.GetDetailsText;
+    const wrapped=function(...args){
+      const overview=this.props?.overview;
+      if(!stopped&&overview?.BIsSelectedClientLocal?.()&&!this.props?.strGameActionDetailsOverride&&!this.state?.unGameActionID){
+        const id=Number(overview.appid)>>>0;
+        if(window.PhalkGOG?.isPreparingDownload?.(id)||
+           window.PhalkEpicGames?.isPreparingDownload?.(id)){
+          return 'Preparing to download...';
+        }
+        const items=window.downloadsStore?.m_DownloadItems?.get('0')||[];
+        const job=items.find(item=>item.phalkDownloadSource&&(Number(item.appid)>>>0)===id);
+        if(job&&(job.active||job.paused)){
+          const percent=Number(job.overall_percent_complete);
+          if(Number.isFinite(percent)){
+            const text=Math.trunc(Math.max(0,Math.min(100,percent)))+'%';
+            const speed=job.active&&!job.paused?formatDownloadSpeed(job.phalkDownloadSpeed):'';
+            return speed?text+' ('+speed+')':text;
+          }
+        }
+      }
+      return original.apply(this,args);
+    };
+    proto.GetDetailsText=wrapped;
+    downloadDetailsPrototypes.set(proto,{original,wrapped});
+  }
   function refreshPlayBar(id,syncOverview){
     if(id==null||stopped)return;
     const key=Number(id)>>>0;
@@ -3679,6 +4180,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       const overview=props?.overview;
       if((Number(overview?.appid??props?.details?.unAppID??props?.appid)>>>0)!==key)continue;
       components.add(component);
+      if(status)patchDownloadDetails(component);
       if(overview)syncOverview?.(overview);
       component.forceUpdate();
     }
@@ -5189,6 +5691,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       return addGameAnchorMatches.get(type);
     };
     const render=(original)=>function(type,props,...args){
+      if(!stopped&&props?.item&&typeof props.strName==='string')type=downloadListType(type,props);
       if(!stopped&&isAddGameSubmenu(type))type=wrapAddGameSubmenu(type);
       if(!stopped&&props?.details)type=cloudStatusRow(type,props.details);
       if(!stopped&&type==='span'&&window.SteamUIStore?.MainInstanceUIMode===4)props=bigPictureCloudLabel(props);
@@ -5499,7 +6002,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     if (panels && panels[pluginName]===settingsPanel) delete panels[pluginName];
     settingsPanel=undefined;
   }
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,setPlaytimeOverride:publishPlaytimeOverride,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;restoreDownloadDetails();stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of rows.keys())unpublishManualRow(id);removeLibrarySettings();stopControllers();restoreShortcutClassification();window.BigPictureGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   installPowerMenu().catch(error=>log('Power menu',error));
   installLibraryUrls();
   classifyLibraryShortcuts(window.appStore?.m_mapApps);
@@ -5716,6 +6219,8 @@ function startStoreLibrary({
     const job=lastJob,id=job&&appIds.get(job.app_name);
     if(id===undefined||!['running','paused'].includes(job.state)||job.stage!=='game'||job.action==='uninstall')return;
     return {appid:id,phalkDownloadName:job.app_name,phalkDownloadSource:source,overall_percent_complete:job.progress||0,
+        phalkDownloadSpeed:job.state==='running'&&Number.isFinite(job.download_speed)
+          ?Math.round(job.download_speed*1048576):undefined,
         active:job.state==='running',paused:job.state==='paused',completed:false,queue_index:0,
         deferred_time:0,completed_time:0,buildid:0,target_buildid:1,update_result:0,update_error:'',
         // Steam indexes Content, Workshop and Shader even when only Content is active.
@@ -6134,6 +6639,15 @@ function startStoreLibrary({
     return removed;
   }
   let starting=false;
+  function isPreparingDownload(id){
+    if(stopped)return false;
+    const job=starting||lastJob;
+    if(!job||job.state!=='running'||
+       !['install','update'].includes(job.action)||
+       job.stage==='game')return false;
+    const appId=appIds.get(job.app_name);
+    return appId!==undefined&&(Number(appId)>>>0)===(Number(id)>>>0);
+  }
   function reportError(error){
     console.warn('[Phalk '+collectionName+']',error);
     for(const listener of jobListeners)listener(error.message||String(error));
@@ -6141,7 +6655,8 @@ function startStoreLibrary({
   function publishJob(job){
     if(stopped||!job)return;
     const changed=lastJob?.app_name!==job.app_name||lastJob?.action!==job.action||
-      lastJob?.state!==job.state||lastJob?.stage!==job.stage||lastJob?.progress!==job.progress;
+      lastJob?.state!==job.state||lastJob?.stage!==job.stage||lastJob?.progress!==job.progress||
+      lastJob?.download_speed!==job.download_speed;
     lastJob=job;
     const name=job.app_name;
     const game=games.find(row=>row.app_name===name);
@@ -6358,7 +6873,7 @@ function startStoreLibrary({
     if(appIds.size){patchUndo.push(libraryCache.hydrateSteam(appIds,refreshSteam));loadInstalledState();}
     loadAutoAddPreference();
   }
-  window[globalName]={refresh:reload,addAll,removeAll,installState,...cloudControls,detectExistingInstall,importDetectedGame,shortcutId:name=>appIds.get(name),readShortcut,installSizeSource:id=>libraryCache.sizeSource(byId(id)),settingsSection:()=>{ensureSettingsSection();return settingsSection?.()||null;},onDismount(){stopped=true;const downloads=window.downloadsStore?.m_DownloadItems;if(downloads?.set)downloads.set('0',(downloads.get('0')||[]).filter(item=>!appIds.has(item.phalkDownloadName)));clearTimeout(statusTimer);clearTimeout(menuTimer);clearTimeout(settingsTimer);clearTimeout(startTimer);clearTimeout(autoAddLoadTimer);clearTimeout(autoAddTimer);for(const [menu,record] of menuPatches)restoreMenu(menu,record);menuPatches.clear();settingsSection=undefined;for(const undo of patchUndo.reverse())try{undo?.();}catch{};}};
+  window[globalName]={refresh:reload,addAll,removeAll,installState,isPreparingDownload,...cloudControls,detectExistingInstall,importDetectedGame,shortcutId:name=>appIds.get(name),readShortcut,installSizeSource:id=>libraryCache.sizeSource(byId(id)),settingsSection:()=>{ensureSettingsSection();return settingsSection?.()||null;},onDismount(){stopped=true;const downloads=window.downloadsStore?.m_DownloadItems;if(downloads?.set)downloads.set('0',(downloads.get('0')||[]).filter(item=>!appIds.has(item.phalkDownloadName)));clearTimeout(statusTimer);clearTimeout(menuTimer);clearTimeout(settingsTimer);clearTimeout(startTimer);clearTimeout(autoAddLoadTimer);clearTimeout(autoAddTimer);for(const [menu,record] of menuPatches)restoreMenu(menu,record);menuPatches.clear();settingsSection=undefined;for(const undo of patchUndo.reverse())try{undo?.();}catch{};}};
   const core=window.PhalkNonSteamLibrary;
   if(core&&typeof core.onDismount==='function'&&!core[lifecycleKey]){
     const original=core.onDismount;function wrapped(){window[globalName]?.onDismount?.();return original.apply(this,arguments);}

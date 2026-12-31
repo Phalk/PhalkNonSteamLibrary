@@ -214,11 +214,7 @@ local fs = require('fs')
 local json = require('json')
 local logger = require('logger')
 local function log(message)
-  pcall(function()
-    local path = require('phalk_config').path('diagnostic.log')
-    local file = io.open(path, 'a')
-    if file then file:write(os.date('%Y-%m-%d %H:%M:%S '), message, '\n'); file:close() end
-  end)
+  require('phalk_config').log(message)
 end
 
 local scanLanguage
