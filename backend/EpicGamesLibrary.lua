@@ -30,7 +30,7 @@ local epicSettingsPath = fs.join(root, 'settings.json')
 local systemRoot = os.getenv('SystemRoot') or 'C:\\Windows'
 
 local function epicCredentialsPath(account)
-  return config.path('epic-' .. account .. '.json')
+  return require('Storage').accountPath(account,'epic.json')
 end
 
 local epicLaunchScript = [=[
@@ -370,7 +370,7 @@ local function localTitle(name)
 end
 
 local function spawnStage(job, stage, executable, args, tag)
-  return shared.spawnStage(root, job, stage, executable, args, tag)
+  return shared.spawnStage(root, job, stage, executable, args, tag, 'epic')
 end
 
 local querySize, stopSize = shared.sizeLookup(spawnStage, readTail, function(info, name)

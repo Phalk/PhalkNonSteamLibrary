@@ -4,15 +4,17 @@ local json=require('json')
 local config=require('phalk_config')
 
 local tokenUrl='https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token'
-local libraryUrl='https://library-service.live.use1a.on.epicgames.com/library/api/public/items?includeMetadata=true&platform=Windows'
+local libraryUrl='https://library-service.live.use1a.on.epicgames.com/library/api/public/items?includeMetadata=true&includeTitles=true&includeCategories=games&platform=Windows'
 local graphUrl='https://launcher.store.epicgames.com/graphql'
 local basic='MzRhMDJjZjhmNDQxNGUyOWIxNTkyMTg3NmRhMzZmOWE6ZGFhZmJjY2M3Mzc3NDUwMzlkZmZlNTNkOTRmYzc2Y2Y='
 local accountStates,assetCache,installedNameCache,epicPlaytimeCache={},{},{},{}
+local storage=require('Storage')
+local negativePath=storage.path('cache','epic','no-achievements.json')
 local negativeAchievementCache
 local function negatives()
   if negativeAchievementCache then return negativeAchievementCache end
   negativeAchievementCache={}
-  local file=config.path('epic-no-achievements.json')
+  local file=negativePath
   if not fs.is_file(file) then return negativeAchievementCache end
   local raw=utils.read_file(file)
   if type(raw)~='string' or not raw:match('^%s*{.*}%s*$') then return negativeAchievementCache end
@@ -21,8 +23,7 @@ local function negatives()
   return negativeAchievementCache
 end
 local function saveNegatives(entries)
-  if not fs.is_directory(config.dir) then fs.create_directories(config.dir) end
-  if utils.write_file(config.path('epic-no-achievements.json'),json.encode(entries))~=true then
+  if not storage.writeJson(negativePath,entries) then
     return false
   end
   negativeAchievementCache=entries
@@ -33,8 +34,7 @@ local function rememberNegative(namespace,appid)
   local entries=negatives()
   local shortcuts=entries[namespace]
   if type(shortcuts)~='table' then shortcuts={} end
-  if shortcuts[appid] then return end
-  shortcuts[appid]=true
+  shortcuts[appid]=os.time()
   entries[namespace]=shortcuts
   saveNegatives(entries)
 end
@@ -42,18 +42,15 @@ end
 function ResetEpicAchievementSearch(appid,account)
   if type(account)=='string' and account:match('^%d+$') then assetCache[account]=nil end
   local entries,updated=negatives(),{}
-  local legacy,matched=false,false
+  local changed=false
   for namespace,shortcuts in pairs(entries) do
-    if type(shortcuts)=='table' and shortcuts[appid] then
-      matched=true
-    else
+    if type(shortcuts)=='table' and not shortcuts[appid] then
       updated[namespace]=shortcuts
-      if shortcuts==true and not namespace:match('^reset:') then legacy=true end
+    else
+      changed=true
     end
   end
-  -- Older records only have a namespace. Apply the reset when this shortcut next matches.
-  if legacy and not matched then updated['reset:'..appid]=true end
-  if not matched and not legacy then return true end
+  if not changed then return true end
   return saveNegatives(updated)
 end
 
@@ -122,13 +119,14 @@ end
 
 local function state(account)
   local c=read(account);local s=accountStates[account]
-  if not s or s.refreshToken~=c.refreshToken then s={};accountStates[account]=s end
+  if not s or s.refreshToken~=c.refreshToken then s={refreshToken=c.refreshToken};accountStates[account]=s end
   if type(c.accessToken)~='string'or c.accessToken==''or os.time()>=(tonumber(c.accessExpires)or 0)then
     if type(c.refreshToken)~='string'or c.refreshToken==''or os.time()>=(tonumber(c.refreshExpires)or 0)then return nil end
     local result=tokenPost('grant_type=refresh_token&refresh_token='..formEncode(c.refreshToken)..'&token_type=eg1')
     if not result or not applyToken(account,result)then return nil end
     c=read(account);s.refreshToken=c.refreshToken;assetCache[account]=nil
   end
+  s.accountId=c.accountId
   return c,s
 end
 local function epicRequest(url,token,account,method,body)
@@ -141,7 +139,7 @@ local function assetsFor(account,token,s)
   if cached and cached.token==token and now-cached.at<3600 then return cached.items end
   local url,items=libraryUrl,{}
   for _=1,30 do
-    local res=epicRequest(url,token,account)
+    local res=epicRequest(url,token,s.accountId)
     local data=decode(res);if not data then return nil end
     for _,item in ipairs(data.records or{})do items[#items+1]=item end
     local cursor=data.responseMetadata and data.responseMetadata.nextCursor
@@ -210,6 +208,8 @@ local function titleOf(asset)
   return asset.title or m.title or m.Title or m.displayName or m.name or m.appName or asset.appName
 end
 local function launchAppName(game)
+  local provider,name=config.storeShortcut(game)
+  if provider=='epic' then return name end
   local launch=tostring(game.launch_options or '')
   return launch:match('[?&]app[Nn]ame=([%w_%-]+)')
     or launch:match('com%.epicgames%.launcher://apps/([%w_%-]+)')
@@ -221,12 +221,15 @@ local function matchAsset(items,game)
   if appName then
     local found
     for _,item in ipairs(items)do
-      if type(item.appName)=='string'and item.appName:lower()==appName:lower()then
+      local metadata=type(item.metadata)=='table' and item.metadata or {}
+      local name=item.appName or metadata.appName or metadata.app_name
+      if type(name)=='string' and name:lower()==appName:lower()then
         if found and found.namespace~=item.namespace then return nil end
         found=item
       end
     end
     if found then return found end
+    if config.storeShortcut(game)=='epic' then return nil end
   end
   local key=titleKey(game.name);if key==''then return nil end
   local found
@@ -239,7 +242,7 @@ local function matchAsset(items,game)
   return found
 end
 function GetEpicPlaytime(game,steamAccount)
-  if type(game)~='table'or not validAccount(steamAccount)then return nil end
+  if type(game)~='table'or not validAccount(steamAccount)or config.storeShortcut(game)=='gog' then return nil end
   local token,s=state(steamAccount);if not token then return nil end
   local appName=launchAppName(game) or installedAppName(game)
   if not appName then
@@ -308,24 +311,13 @@ function FindEpicAchievements(game,steamAccount)
   if type(game)~='table'or not validAccount(steamAccount)then return nil end
   local appid=string.format('%.0f',tonumber(game.appid) or 0)
   local entries=negatives()
-  for _,shortcuts in pairs(entries) do
-    if type(shortcuts)=='table' and shortcuts[appid] then return nil end
-  end
   local token,s=state(steamAccount);if not token then return nil end
   local assets=assetsFor(steamAccount,token.accessToken,s);if not assets then return nil end
   local asset=matchAsset(assets,game)
   if not asset or type(asset.namespace)~='string'or asset.namespace==''then return nil end
   local gameKey=asset.namespace
-  local pending='reset:'..appid
-  if entries[pending] then
-    entries[pending]=nil
-    if entries[gameKey]==true then entries[gameKey]=nil end
-    saveNegatives(entries)
-  end
-  if entries[gameKey] then
-    rememberNegative(gameKey,appid)
-    return nil
-  end
+  local negative=type(entries[gameKey])=='table' and entries[gameKey][appid]
+  if type(negative)=='number' and os.time()-negative<86400 then return nil end
   local function fetchSchema(locale)
     local data=graph(token.accessToken,token.accountId,schemaQuery,{SandboxId=asset.namespace,Locale=locale})
     return data,data and data.Achievement and data.Achievement.productAchievementsRecordBySandbox

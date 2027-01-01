@@ -20,7 +20,7 @@ local gogSettingsPath = fs.join(root, 'settings.json')
 local systemRoot = os.getenv('SystemRoot') or 'C:\\Windows'
 
 local function gogCredentialsPath(account)
-  return config.path('gog-' .. account .. '.json')
+  return require('Storage').accountPath(account,'gog.json')
 end
 
 local defaultCometPath = fs.join(root, 'bin', 'comet.exe')
@@ -137,7 +137,7 @@ local function infoArgs(name)
 end
 
 local function spawnStage(job, stage, executable, args, tag)
-  return shared.spawnStage(root, job, stage, executable, args, tag)
+  return shared.spawnStage(root, job, stage, executable, args, tag, 'gog')
 end
 
 local querySize, stopSize = shared.sizeLookup(spawnStage, readTail, function(info)

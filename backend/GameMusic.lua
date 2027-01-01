@@ -7,36 +7,96 @@ local M = {}
 local CHUNK = 512 * 1024
 local types = {mp3='audio/mpeg', m4a='audio/mp4', webm='audio/webm', opus='audio/ogg', ogg='audio/ogg', aac='audio/aac'}
 
-function M.track(music, id)
-  if type(id) ~= 'string' or not id:match('^%d+$') or #id > 10 then return nil end
-  local index = fs.join(music, id .. '.track.json')
-  if fs.exists(index) then
-    local text = utils.read_file(index)
-    if not text then return nil end
-    local ok, item = pcall(json.decode, text)
-    local name = ok and type(item) == 'table' and item.file
-    if type(name) ~= 'string' or not name:match('^' .. id .. '%.[%w_%-]+%.[%w]+$') then return nil end
-    local file = fs.join(music, name)
-    if not fs.exists(file) then return nil end
-    return file, type(item.title)=='string' and item.title or nil
-  end
-  local file = fs.join(music, id .. '.mp3')
-  return fs.exists(file) and file or nil
+local storage = require('Storage')
+local indexPath = storage.path('data', 'music-tracks.json')
+
+local function validId(id)
+  return type(id)=='string' and #id<=10 and id:match('^%d+$')
 end
 
-function M.removeTrack(music, id)
-  if type(id) ~= 'string' or not id:match('^%d+$') or #id > 10 then return {error='Invalid game ID'} end
-  local file = M.track(music, id)
-  if file then
-    local removed, err = os.remove(file)
-    if not removed then return {error='Could not remove saved audio: '..tostring(err)} end
+local function validName(name)
+  if type(name)~='string' then return false end
+  local video, extension=name:match('^([%w_%-]+)%.([%w]+)$')
+  return video and #video==11 and types[extension]~=nil
+end
+
+local function readIndex()
+  if not fs.is_file(indexPath) then return {version=1,tracks={}} end
+  local data=storage.readJson(indexPath)
+  if not data or data.version~=1 or type(data.tracks)~='table' then
+    return nil,'Music track index is invalid'
   end
-  local index = fs.join(music, id .. '.track.json')
-  if fs.exists(index) then
-    local removed, err = os.remove(index)
-    if not removed then return {error='Could not remove saved track details: '..tostring(err)} end
+  for id,item in pairs(data.tracks) do
+    if not validId(id) or type(item)~='table' or not validName(item.file) then
+      return nil,'Music track index contains invalid entries'
+    end
   end
+  return data
+end
+
+local function removeUnused(music,data,name)
+  if not validName(name) then return end
+  for _,item in pairs(data.tracks) do
+    if item.file==name then return end
+  end
+  local path=fs.join(music,name)
+  if fs.is_file(path) then os.remove(path) end
+end
+
+function M.track(music,id)
+  if not validId(id) then return nil end
+  local data,err=readIndex()
+  if not data then error(err) end
+  local item=data.tracks[id]
+  if not item then return nil end
+  local file=fs.join(music,item.file)
+  if not fs.is_file(file) then return nil end
+  return file,type(item.title)=='string' and item.title or nil
+end
+
+function M.saveTrack(music,id,name,title)
+  if not validId(id) or not validName(name) then return false,'Invalid track' end
+  if not fs.is_file(fs.join(music,name)) then return false,'Audio file missing' end
+  local data,err=readIndex()
+  if not data then return false,err end
+  local previous=data.tracks[id]
+  data.tracks[id]={file=name,title=title}
+  local saved,why=storage.writeJson(indexPath,data)
+  if not saved then return false,why end
+  if previous then removeUnused(music,data,previous.file) end
+  return true
+end
+
+function M.removeTrack(music,id)
+  if not validId(id) then return {error='Invalid game ID'} end
+  local data,err=readIndex()
+  if not data then return {error=err} end
+  local previous=data.tracks[id]
+  if not previous then return {ok=true} end
+  data.tracks[id]=nil
+  local saved,why=storage.writeJson(indexPath,data)
+  if not saved then return {error=why or 'Could not save track index'} end
+  removeUnused(music,data,previous.file)
   return {ok=true}
+end
+
+function M.cleanOrphans(music)
+  local data,err=readIndex()
+  if not data then return false,err end
+  local referenced={}
+  for _,item in pairs(data.tracks) do
+    referenced[item.file]=true
+  end
+  local entries=fs.list(music)
+  if type(entries)~='table' then return false,'Could not list music directory' end
+  for _,entry in ipairs(entries) do
+    local name=type(entry)=='table' and entry.name
+    if validName(name) and not referenced[name] then
+      local path=fs.join(music,name)
+      if fs.is_file(path) then os.remove(path) end
+    end
+  end
+  return true
 end
 
 function M.chunk(music, id, offset)
@@ -65,14 +125,34 @@ local audio = require('audio_reader')
 
 local M = {}
 local jobs, order = {}, {}
-local root, music
+local root, music, temporary
 local extensions = {'m4a','webm','opus','mp3','ogg','aac'}
 local maxDuration = 300
 
 function M.init(pluginRoot)
   root = pluginRoot
-  music = fs.join(root, 'music')
+  music = require('Storage').path('media', 'music')
+  temporary = require('Storage').path('temp', 'music')
   fs.create_directories(music)
+  fs.create_directories(temporary)
+  pcall(audio.cleanOrphans,music)
+
+
+  -- Recover temporary files left by interrupted music jobs.
+  local ok,entries=pcall(fs.list,temporary)
+  if ok and type(entries)=='table' then
+    local abandoned={}
+    for _,entry in ipairs(entries) do
+      local name=type(entry)=='table' and entry.name
+      if type(name)=='string' then
+        local id=name:match('^_pending_(%d+)%.') or name:match('^_converted_(%d+)%.')
+        if id and #id<=10 then abandoned[id]=true end
+      end
+    end
+    for id in pairs(abandoned) do
+      pcall(process.cleanTemporary,temporary,id)
+    end
+  end
 end
 
 local function parse(text)
@@ -84,7 +164,7 @@ end
 local missingYtDlp = 'yt-dlp is missing or the configured path is invalid. Open Millennium Settings > Phalk Non-Steam Library > Game music > Download tools to download yt-dlp or set its executable path.'
 
 local function tool(field, name)
-  local config = parse(utils.read_file(fs.join(root, 'settings.json'))) or {}
+  local config = parse(utils.read_file(require('Storage').path('config', 'music-settings.json'))) or {}
   local configured = config[field]
   if type(configured) == 'string' and configured ~= '' then
     if fs.exists(configured) or (not configured:find('[\\/:]') and process.onPath(configured)) then
@@ -92,16 +172,16 @@ local function tool(field, name)
     end
     return nil
   end
-  for _, candidate in ipairs({fs.join(root, name .. '.exe'), fs.join(root, 'bin', name .. '.exe')}) do
-    if fs.exists(candidate) then return candidate end
-  end
+  local candidate = require('Storage').path('tools', name .. '.exe')
+  if fs.is_file(candidate) then return candidate end
   if process.onPath(name .. '.exe') then return name .. '.exe' end
 end
 
-local function tmp(job, ext) return fs.join(music, '_pending_' .. job.id .. '.' .. ext) end
-local function converted(job) return fs.join(music, '_converted_' .. job.id .. '.mp3') end
+local function tmp(job, ext) return fs.join(temporary, '_pending_' .. job.id .. '.' .. ext) end
+local function converted(job) return fs.join(temporary, '_converted_' .. job.id .. '.mp3') end
 local function cleanup(job)
-  return process.cleanTemporary(music, job.id)
+  if job.log then os.remove(job.log) end
+  return process.cleanTemporary(temporary, job.id)
 end
 
 local function nonempty(path)
@@ -117,7 +197,8 @@ local function fail(job, message)
   job.state = 'error'; job.stage = 'error'; job.error = tostring(message); job.finished = os.time(); job.progress = nil
 end
 local function start(job, exe, args)
-  job.log = fs.join(music, '_job_' .. job.id .. '.log')
+  if job.log then os.remove(job.log) end
+  job.log = process.capture('music', job.stage)
   local handle, err = process.spawn(exe, args, job.log)
   if not handle then
     if exe == job.ytdlp and not tool('ytDlpPath', 'yt-dlp') then err = missingYtDlp end
@@ -144,8 +225,18 @@ local function nextCandidate(job, reason)
   if not candidate then
     return fail(job, 'No valid audio found: ' .. tostring(reason or 'No eligible search results'))
   end
-  job.video = candidate.id; job.title = candidate.title; job.stage = 'downloading'; job.progress = nil
-  start(job, job.ytdlp, {'--ignore-config','--force-ipv4','--socket-timeout','15','--retries','2','--extractor-retries','1','--no-playlist','--no-continue','--abort-on-unavailable-fragments','--match-filters','duration > 0 & duration <= ' .. maxDuration .. ' & !is_live','--newline','--progress','--progress-template','download:BGMPROGRESS:%(progress._percent_str)s','-f','bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[ext=opus]/bestaudio[ext=mp3]/bestaudio','-o',fs.join(music, '_pending_' .. job.id .. '.%(ext)s'),'https://www.youtube.com/watch?v=' .. candidate.id})
+  job.video = candidate.id; job.title = candidate.title
+  for _,extension in ipairs({'mp3','m4a','webm','opus','ogg','aac'}) do
+    local name=candidate.id .. '.' .. extension
+    if nonempty(fs.join(music,name)) then
+      local saved,err=audio.saveTrack(music,job.id,name,job.title)
+      if not saved then return fail(job,err or 'Could not reuse saved audio') end
+      job.state='ready';job.stage='done';job.progress=100;job.finished=os.time()
+      return
+    end
+  end
+  job.stage = 'downloading'; job.progress = nil
+  start(job, job.ytdlp, {'--ignore-config','--force-ipv4','--socket-timeout','15','--retries','2','--extractor-retries','1','--no-playlist','--no-continue','--abort-on-unavailable-fragments','--match-filters','duration > 0 & duration <= ' .. maxDuration .. ' & !is_live','--newline','--progress','--progress-template','download:BGMPROGRESS:%(progress._percent_str)s','-f','bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[ext=opus]/bestaudio[ext=mp3]/bestaudio','-o',fs.join(temporary, '_pending_' .. job.id .. '.%(ext)s'),'https://www.youtube.com/watch?v=' .. candidate.id})
 end
 
 local function searchComplete(job, text)
@@ -176,11 +267,13 @@ end
 
 local function saveResult(job, source, extension)
   job.stage = 'saving'; job.progress = nil
-  local name = job.id .. '.' .. job.video .. '.' .. extension
-  if not process.move(source, fs.join(music, name)) then return fail(job, 'Could not save audio') end
-  local index = fs.join(music, job.id .. '.track.tmp')
-  local ok, err = utils.write_file(index, json.encode({file=name,title=job.title}))
-  if not ok or not process.move(index, fs.join(music, job.id .. '.track.json')) then return fail(job, err or 'Could not save track index') end
+  local name = job.video .. '.' .. extension
+  local destination = fs.join(music, name)
+  if not nonempty(destination) then
+    if not process.move(source,destination) then return fail(job,'Could not save audio') end
+  end
+  local ok,err=audio.saveTrack(music,job.id,name,job.title)
+  if not ok then return fail(job,err or 'Could not save track index') end
   job.state = 'ready'; job.stage = 'done'; job.progress = 100; job.finished = os.time()
   cleanup(job)
 end
@@ -305,7 +398,7 @@ function M.call(arg)
     return {
       available = file ~= nil,
       title = title,
-      video = file and file:match('%.([%w_%-]+)%.[%w]+$') or nil,
+      video = file and file:match('([%w_%-]+)%.[%w]+$') or nil,
       downloading = job and job.state == 'working' or false,
       stage = job and job.stage or nil,
       progress = job and job.progress or nil,
@@ -323,8 +416,7 @@ function M.call(arg)
     if not tool('ytDlpPath', 'yt-dlp') then return {error=missingYtDlp} end
     local previousVideo
     if arg.replace and arg.different == true and current then
-      -- The cached filename embeds the YouTube video ID, including after a restart.
-      local video = current:match('%.([%w_%-]+)%.[%w]+$')
+      local video = current:match('([%w_%-]+)%.[%w]+$')
       if video and #video == 11 then previousVideo = video end
     end
     if not jobs[id] then order[#order+1] = id end
@@ -375,7 +467,8 @@ local sources = {
 
 function M.init(pluginRoot)
   root = pluginRoot
-  bin = fs.join(root, 'bin')
+  bin = require('Storage').path('tools')
+  fs.create_directories(bin)
 end
 
 local function read(path)
@@ -404,6 +497,8 @@ end
 
 local function launch(j, stage, exe, args)
   j.stage = stage
+  os.remove(j.log)
+  j.log = process.capture('music',j.stage)
   local handle, err = process.spawn(exe, args, j.log)
   if not handle then return fail(j, err or 'Could not start installer process') end
   j.handle = handle
@@ -441,7 +536,7 @@ local function finish(j, source)
   if not process.move(source, destination) then
     return fail(j, 'Could not replace the executable. Wait for active music downloads to finish and retry.')
   end
-  local settingsPath = fs.join(root, 'settings.json')
+  local settingsPath = require('Storage').path('config', 'music-settings.json')
   local text = utils.read_file(settingsPath)
   local config = {}
   if text and text ~= '' then
@@ -450,10 +545,8 @@ local function finish(j, source)
     config = value
   end
   config[j.spec.field] = destination
-  local temp = fs.join(bin, '_settings.tmp')
-  local ok, err = utils.write_file(temp, json.encode(config))
-  if not ok or not process.move(temp, settingsPath) then
-    pcall(os.remove, temp)
+  local ok, err = require('Storage').writeJson(settingsPath, config)
+  if not ok then
     return fail(j, err or 'Installed, but could not save settings')
   end
   j.state = 'done'
@@ -508,6 +601,7 @@ function M.pump()
   if ok == nil then return end
   j.handle = nil
   local output = read(j.log)
+  os.remove(j.log)
   if not ok then return fail(j, j.stage .. ': ' .. (output ~= '' and output:sub(-500) or tostring(code))) end
   local success, err = pcall(advance, j, output)
   if not success then fail(j, err) end
@@ -527,13 +621,14 @@ function M.call(arg)
   for _, name in ipairs(spec.archive and {'curl','certutil','tar'} or {'curl','certutil'}) do
     if not fs.exists(system(name)) then return {error='Required Windows tool not found: ' .. name .. '.exe'} end
   end
-  local dir = fs.join(bin, '_install_' .. arg.name)
+  local storage = require('Storage')
+  local dir = storage.path('temp', 'install-' .. arg.name)
   fs.create_directories(dir)
   job = {
     name=arg.name, spec=spec, dir=dir, state='working',
     payload=fs.join(dir, spec.archive and 'release.zip' or 'download.exe'),
     checksum=fs.join(dir, 'checksum.txt'), extracted=fs.join(dir, 'ffmpeg.exe'),
-    log=fs.join(dir, 'install.log')
+    log=fs.join(dir,'output.tmp')
   }
   cleanup(job)
   fetch(job, 'checksum', spec.checksum, job.checksum, '1000000')
@@ -541,7 +636,7 @@ function M.call(arg)
 end
 
 function M.ensureYtDlp()
-  local settingsPath = fs.join(root, 'settings.json')
+  local settingsPath = require('Storage').path('config', 'music-settings.json')
   local settings = {}
   local raw = utils.read_file(settingsPath)
   if type(raw) == 'string' and raw ~= '' then
@@ -555,7 +650,8 @@ function M.ensureYtDlp()
   if fs.is_file(defaultPath) then
     settings.ytDlpPath = defaultPath
     fs.create_directories(root)
-    utils.write_file(settingsPath, json.encode(settings))
+    local saved, err = require('Storage').writeJson(settingsPath, settings)
+    if not saved then return {state='error', error=err or 'Could not save settings'} end
     return {name='yt-dlp', state='done', path=defaultPath}
   end
   return M.call({action='install', name='yt-dlp'})
@@ -576,9 +672,8 @@ local millennium = require("millennium")
 local fs = require("fs")
 local utils = require("utils")
 local json = require("json")
-local steam = millennium.steam_path()
-local legacy = fs.join(steam, "millennium", "plugins", "BigPictureGameMusic")
-local root = fs.is_directory(legacy) and legacy or fs.join(steam, "millennium", "config", "PhalkLibrary", "GameMusic")
+local storage = require("Storage")
+local root = storage.root
 local musicJobs, installer
 local function initialize()
   if musicJobs then return end
@@ -598,7 +693,7 @@ function MusicRPC(payload)
     if arg.action == 'game-options' then
       local id=tonumber(arg.id)
       if not id or id~=math.floor(id) or id<=0 or id>4294967295 then return {error='Invalid AppID'} end
-      local path=fs.join(root,'game-preferences.json')
+      local path=storage.path('data','music-preferences.json')
       local saved={}
       if fs.is_file(path) then
         local raw=utils.read_file(path);local parsed, data=pcall(json.decode,raw or '')
@@ -608,17 +703,13 @@ function MusicRPC(payload)
       local entry=saved[string.format('%.0f',id)]
       local dontPlay
       if type(entry)=='table' and type(entry.dont_play_music)=='boolean' then dontPlay=entry.dont_play_music end
-      if dontPlay==nil and id>=2147483648 then
-        local links=require('links').get()
-        local legacy=type(links.links)=='table' and links.links[string.format('%.0f',id)] or nil
-        dontPlay=type(legacy)=='table' and legacy.dont_play_music==true or false
-      end
+      -- Music preferences are stored independently from game links.
       return {dont_play_music=dontPlay==true,no_track=type(entry)=='table' and entry.no_track==true}
     end
     if arg.action == 'set-game-options' then
       local id=tonumber(arg.id)
       if not id or id~=math.floor(id) or id<=0 or id>4294967295 or type(arg.dont_play_music)~='boolean' then return {error='Invalid game preference'} end
-      local path=fs.join(root,'game-preferences.json')
+      local path=storage.path('data','music-preferences.json')
       local saved={version=1,games={}}
       if fs.is_file(path) then
         local raw=utils.read_file(path);local parsed, data=pcall(json.decode,raw or '')
@@ -629,13 +720,13 @@ function MusicRPC(payload)
       local entry=type(saved.games[key])=='table' and saved.games[key] or {}
       entry.dont_play_music=arg.dont_play_music;saved.games[key]=entry
       fs.create_directories(root)
-      local ok,err=utils.write_file(path,json.encode(saved))
+      local ok,err=storage.writeJson(path,saved)
       if not ok then return {error='Could not save game preference: '..tostring(err)} end
       return {ok=true,dont_play_music=arg.dont_play_music}
     end
     local result=musicJobs.call(arg)
     if arg.action=='remove-track' and result.ok then
-      local path=fs.join(root,'game-preferences.json')
+      local path=storage.path('data','music-preferences.json')
       local saved={version=1,games={}}
       if fs.is_file(path) then
         local raw=utils.read_file(path);local parsed,data=pcall(json.decode,raw or '')
@@ -646,17 +737,17 @@ function MusicRPC(payload)
       local entry=type(saved.games[key])=='table' and saved.games[key] or {}
       entry.no_track=true;saved.games[key]=entry
       fs.create_directories(root)
-      local written,err=utils.write_file(path,json.encode(saved))
+      local written,err=storage.writeJson(path,saved)
       if not written then return {error='Track removed, but its no-track preference could not be saved: '..tostring(err)} end
     elseif arg.action=='download' and (result.state=='working' or result.state=='ready') then
-      local path=fs.join(root,'game-preferences.json')
+      local path=storage.path('data','music-preferences.json')
       if fs.is_file(path) then
         local raw=utils.read_file(path);local parsed,saved=pcall(json.decode,raw or '')
         if parsed and type(saved)=='table' and type(saved.games)=='table' then
           local key=string.format('%.0f',tonumber(arg.id) or 0);local entry=saved.games[key]
           if type(entry)=='table' and entry.no_track then
             entry.no_track=nil
-            if utils.write_file(path,json.encode(saved)) then result.no_track=false end
+            if storage.writeJson(path,saved) then result.no_track=false end
           end
         end
       end
@@ -676,7 +767,7 @@ function IsSteamGameInstalled(appid)
   return require('platform').steam_installation(appid) and '1' or '0'
 end
 function GetSettings()
-  return utils.read_file(fs.join(root, "settings.json")) or "{}"
+  return utils.read_file(storage.path("config", "music-settings.json")) or "{}"
 end
 function SaveSettings(settings)
   if type(settings) ~= "string" or #settings > 8192 then return "invalid settings" end
@@ -689,12 +780,12 @@ function SaveSettings(settings)
     if value[k] ~= nil and type(value[k]) ~= "boolean" then return "invalid option" end
   end
   fs.create_directories(root)
-  local saved, err = utils.write_file(fs.join(root, "settings.json"), json.encode({
+  local saved, err = storage.writeJson(storage.path("config", "music-settings.json"), {
     ytDlpPath=value.ytDlpPath or "", ffmpegPath=value.ffmpegPath or "",
     playInBigPicture=value.playInBigPicture ~= false,
     playOnDesktop=value.playOnDesktop == true, playInBackground=value.playInBackground == true,
     allowUninstalledDownloads=value.allowUninstalledDownloads == true
-  }))
+  })
   if not saved then return tostring(err or "could not save settings") end
   return ""
 end
@@ -704,11 +795,12 @@ local frontend = [==========[
 function startGameMusic() {
   if (typeof setInterval !== 'function') return;
 const PluginEntryPointMain = () => ({default: function start() {
-  window.BigPictureGameMusic?.onDismount?.();
+  window.PhalkGameMusic?.onDismount?.();
   let selected = null, audio = null, blob = null, generation = 0, delay, interval, connection, closed = false, nextPoll = 0, jobsBusy = false, jobsTimer;
   const pending = new Set();
-  const positions = window.__BigPictureGameMusicPositions ||= new Map();
+  const positions = window.__PhalkGameMusicPositions ||= new Map();
   let options = {playInBigPicture:true, playOnDesktop:false, playInBackground:false, allowUninstalledDownloads:false}, playbackAllowed = false, settingsLoaded = false;
+  const musicOptionsMemory=window.__PhalkMusicOptionsMemory||=new Map();
   function musicCacheKey(){
     const user=window.friendStore?.currentUserSteamID?.GetAccountID?.()||window.appStore?.m_cm?.steamid?.GetAccountID?.();
     return user?'PhalkNonSteamLibrary.musicOptions.v1.'+user:null;
@@ -718,10 +810,10 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(!key)return;
     const {playInBigPicture,playOnDesktop,playInBackground}=settings;
     if([playInBigPicture,playOnDesktop,playInBackground].some(value=>typeof value!=='boolean'))return;
-    try{localStorage.setItem(key,JSON.stringify({playInBigPicture,playOnDesktop,playInBackground}));}catch{}
+    musicOptionsMemory.set(key,{playInBigPicture,playOnDesktop,playInBackground});
   }
   try{
-    const key=musicCacheKey(),saved=key&&JSON.parse(localStorage.getItem(key)||'null');
+    const key=musicCacheKey(),saved=key&&musicOptionsMemory.get(key);
     if(saved&&['playInBigPicture','playOnDesktop','playInBackground'].every(name=>typeof saved[name]==='boolean')){
       options.playInBigPicture=saved.playInBigPicture;
       options.playOnDesktop=saved.playOnDesktop;
@@ -895,7 +987,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   function recoverAudio(id, player, token, error) {
     if (id !== selected || token !== generation || audio !== player) return;
     if (player._streaming) streamFailures.add(id);
-    console.warn('[BigPictureGameMusic] Audio playback:', error);
+    console.warn('[PhalkGameMusic] Audio playback:', error);
     audioRetryUntil.set(id, Date.now() + 5000);
     stop(true);
     nextPoll = Date.now() + 5000;
@@ -918,10 +1010,10 @@ const PluginEntryPointMain = () => ({default: function start() {
       const labels = {queued:'Waiting to download', searching:'Searching YouTube', downloading:'Downloading', processing:'Trimming silence and normalizing', saving:'Saving audio', done:'Done', error:'Download failed'};
       const percent = (job.stage === 'downloading' || job.stage === 'processing') && Number.isFinite(job.progress) ? ' ' + Math.min(100,Math.max(0,job.progress)).toFixed(1) + '%' : '';
       window.PhalkNonSteamLibrary?.showToast?.('music-download',(labels[job.stage] || 'Preparing') + percent);
-    } catch (e) { console.warn('[BigPictureGameMusic] Download status:', e); }
+    } catch (e) { console.warn('[PhalkGameMusic] Download status:', e); }
     finally { jobsBusy = false; }
   }
-  const backendQueue = window.__BigPictureGameMusicBackendQueue ||= {tail:Promise.resolve()};
+  const backendQueue = window.__PhalkGameMusicBackendQueue ||= {tail:Promise.resolve()};
   function callBackend(method, args = {}, stillRelevant) {
     const shared=window.PhalkNonSteamLibrary?.callBackend;
     if(shared){
@@ -1017,7 +1109,7 @@ const PluginEntryPointMain = () => ({default: function start() {
           });
           if (id !== selected || token !== generation || audio !== player) return;
           const target = Number.isFinite(player.duration) && saved >= player.duration ? 0 : saved;
-          try { player.currentTime = target; } catch (e) { console.warn('[BigPictureGameMusic] Could not resume:', e); }
+          try { player.currentTime = target; } catch (e) { console.warn('[PhalkGameMusic] Could not resume:', e); }
         }
         if (!playbackAllowed || bigPictureIntroActive()) return;
         await player.play();
@@ -1029,16 +1121,16 @@ const PluginEntryPointMain = () => ({default: function start() {
         if (!await canDownload(id)) return;
         if (id !== selected || token !== generation) return;
         const name = gameName(id);
-        if (!name) { console.warn('[BigPictureGameMusic] Game name not found for ' + id); return; }
+        if (!name) { console.warn('[PhalkGameMusic] Game name not found for ' + id); return; }
         await request('download', id, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id,query:name + ' OST',replace:false,name}),stillRelevant:()=>id===selected&&token===generation});
         updateOverlay();
       } else if (data.state === 'working') {
         updateOverlay();
       } else if (data.state === 'error') {
 
-        console.warn('[BigPictureGameMusic]', data.error);
+        console.warn('[PhalkGameMusic]', data.error);
       }
-    } catch (e) { if (id === selected && token === generation) { if (audio?._gameId === id) recoverAudio(id, audio, token, e); else {console.warn('[BigPictureGameMusic]', e);audioRetryUntil.set(id,Date.now()+5000);} } }
+    } catch (e) { if (id === selected && token === generation) { if (audio?._gameId === id) recoverAudio(id, audio, token, e); else {console.warn('[PhalkGameMusic]', e);audioRetryUntil.set(id,Date.now()+5000);} } }
     finally { pending.delete(token); }
   }
   function startupMovieActive(doc) {
@@ -1099,7 +1191,7 @@ const PluginEntryPointMain = () => ({default: function start() {
             fade(player, 0, () => { if (!playbackAllowed && audio === player) player.pause(); });
           }
         } else if (player && allowed) {
-          if (player.paused) player.play().then(() => { if (playbackAllowed && audio === player) fade(player, 0.40); }).catch(e => console.warn('[BigPictureGameMusic]', e));
+          if (player.paused) player.play().then(() => { if (playbackAllowed && audio === player) fade(player, 0.40); }).catch(e => console.warn('[PhalkGameMusic]', e));
           else fade(player, 0.40);
         }
       }
@@ -1115,19 +1207,19 @@ const PluginEntryPointMain = () => ({default: function start() {
       }else selectionLostAt=0;
       if (id !== selected) {
         selectionLostAt=0;selected = id; nextPoll = Date.now() + 2000; clearTimeout(delay); stop(mode === 4 && options.playInBigPicture === false); window.PhalkNonSteamLibrary?.clearToast?.('music-download'); updateOverlay();
-        if (id) { console.log('[BigPictureGameMusic] selected ' + id + ' ' + gameName(id)); delay = setTimeout(sync, 750); }
+        if (id) { console.log('[PhalkGameMusic] selected ' + id + ' ' + gameName(id)); delay = setTimeout(sync, 750); }
       }
       if (selected && Date.now() >= nextPoll) { nextPoll = Date.now() + 2000; sync(); }
-    } catch (e) { console.warn('[BigPictureGameMusic]', e); }
+    } catch (e) { console.warn('[PhalkGameMusic]', e); }
   }
-  readSettings().then(value => { options = {...options, ...value}; }).catch(e => console.warn('[BigPictureGameMusic] Settings:', e)).finally(() => { settingsLoaded = true; tick(); });
+  readSettings().then(value => { options = {...options, ...value}; }).catch(e => console.warn('[PhalkGameMusic] Settings:', e)).finally(() => { settingsLoaded = true; tick(); });
   interval = setInterval(tick, 500); jobsTimer = setInterval(() => { updateOverlay(); if ((!window.SteamUIStore || (window.SteamUIStore.MainInstanceUIMode !== 4 && !(window.SteamUIStore.MainInstanceUIMode === 7 && options.playOnDesktop))) && Date.now() >= nextBackgroundJobs) { nextBackgroundJobs = Date.now() + 3000; request('jobs', '0').catch(() => {}); } }, 800); tick(); updateOverlay();
-  window.BigPictureGameMusic = {SettingsPanel, readSettings, saveSettings, toolRequest, games, replaceMusic, trackInfo, playPreview, stopPreview,
+  window.PhalkGameMusic = {SettingsPanel, readSettings, saveSettings, toolRequest, games, replaceMusic, trackInfo, playPreview, stopPreview,
     async removeTrack(id){stopPreview();if(selected===String(id))stop(true);return (await request('remove-track',id)).json();},
     async gameOptions(id){return (await request('game-options',id)).json();},
     async setGameOptions(id,dontPlayMusic){return (await request('set-game-options',id,{body:JSON.stringify({dont_play_music:!!dontPlayMusic})})).json();},
     getSelected: () => selected, onDismount() { closed = true; stopPreview(); clearInterval(interval); clearInterval(jobsTimer); clearTimeout(delay); stop(true); window.PhalkNonSteamLibrary?.clearToast?.('music-download'); }};
-  return window.BigPictureGameMusic;
+  return window.PhalkGameMusic;
 }});
 function SettingsPanel() {
   const React = window.SP_REACT, h = React.createElement;
@@ -1140,7 +1232,7 @@ function SettingsPanel() {
   const [toolMessage, setToolMessage] = React.useState('');
   const installBusy = React.useRef(false);
   const mounted = React.useRef(false);
-  const api = window.BigPictureGameMusic;
+  const api = window.PhalkGameMusic;
   const [ready, setReady] = React.useState(false);
   React.useEffect(() => {
     mounted.current = true;

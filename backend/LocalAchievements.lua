@@ -230,31 +230,33 @@ local function localConfig()
   return config,raw
 end
 
+local storage=require('Storage')
 local achievementSourceMapCache={}
+
 local function readAchievementSourceMap(account)
+  if not storage.validAccount(account) then return {} end
   if achievementSourceMapCache[account] then return achievementSourceMapCache[account] end
-  local file=require('phalk_config').path('achievement-sources-'..account..'.json')
-  if not fs.is_file(file) then achievementSourceMapCache[account]={};return achievementSourceMapCache[account] end
-  local raw=utils.read_file(file);if type(raw)~='string' then return {} end
-  local ok,data=pcall(json.decode,raw);if ok and type(data)=='table' then achievementSourceMapCache[account]=data;return data end
-  achievementSourceMapCache[account]={};return achievementSourceMapCache[account]
+  local file=storage.accountPath(account,'achievement-sources.json')
+  local data=storage.readJson(file) or {}
+  achievementSourceMapCache[account]=data
+  return data
 end
+
 local function writeAchievementSourceMap(account,data)
-  local cfg=require('phalk_config');if not fs.is_directory(cfg.dir) then fs.create_directories(cfg.dir) end
-  local saved=utils.write_file(cfg.path('achievement-sources-'..account..'.json'),json.encode(data))==true
+  if not storage.validAccount(account) then return false end
+  local saved,err=storage.writeJson(storage.accountPath(account,'achievement-sources.json'),data)
   if saved then achievementSourceMapCache[account]=data end
-  return saved
+  return saved,err
 end
+
 local function readSourceDiscovery(account)
-  local file=require('phalk_config').path('achievement-source-discovery-'..account..'.json')
-  if not fs.is_file(file) then return {} end
-  local raw=utils.read_file(file);if type(raw)~='string' then return {} end
-  local ok,data=pcall(json.decode,raw);if ok and type(data)=='table' then return data end
-  return {}
+  if not storage.validAccount(account) then return {} end
+  return storage.readJson(storage.accountCachePath(account,'achievement-source-discovery.json')) or {}
 end
+
 local function writeSourceDiscovery(account,data)
-  local cfg=require('phalk_config');if not fs.is_directory(cfg.dir) then fs.create_directories(cfg.dir) end
-  return utils.write_file(cfg.path('achievement-source-discovery-'..account..'.json'),json.encode(data))==true
+  if not storage.validAccount(account) then return false end
+  return storage.writeJson(storage.accountCachePath(account,'achievement-source-discovery.json'),data)
 end
 local function selectedAchievementSource(account,appid)
   return readAchievementSourceMap(account)[appid]
@@ -265,14 +267,14 @@ function DiscoverAchievementSources(payload)
   if not ok or type(req)~='table' or type(req.account)~='string' or not req.account:match('^%d+$') or not tostring(req.appid):match('^%d+$') then return '{"error":"Invalid game."}' end
   local appid=string.format('%.0f',tonumber(req.appid));local all=readSourceDiscovery(req.account);local cached=all[appid]
   local chosen=selectedAchievementSource(req.account,appid)
+  local existing=scanAccount==req.account and scanLanguage==req.language and scanCache[appid] and scanCache[appid].row
   local function detectedSource(sources)
-    local row=scanCache[appid] and scanCache[appid].row
+    local row=existing
     if type(row)=='table' then for _,item in ipairs(sources or {}) do if item.id==row.source then return row.source end end end
     return ''
   end
-  if type(cached)=='table' and cached.language==req.language and type(cached.sources)=='table' and (chosen=='none' or os.time()-(tonumber(cached.at) or 0)<21600) then
+  if type(cached)=='table' and cached.language==req.language and type(cached.sources)=='table' and (chosen=='none' or #cached.sources>0 and os.time()-(tonumber(cached.at) or 0)<21600) then
     local selected=selectedAchievementSource(req.account,appid)
-    if #cached.sources==0 and not selected then local choices=readAchievementSourceMap(req.account);choices[appid]='none';writeAchievementSourceMap(req.account,choices);selected='none' end
     return json.encode({sources=cached.sources,selected=selected or detectedSource(cached.sources)})
   end
   local shortcutsPath=fs.join(millennium.steam_path(),'userdata',req.account,'config','shortcuts.vdf')
@@ -280,22 +282,23 @@ function DiscoverAchievementSources(payload)
   for _,entry in ipairs(require('shortcuts').parse(shortcutsPath) or {}) do if string.format('%.0f',tonumber(entry.appid) or 0)==appid then game=entry;break end end
   if not game then return '{"error":"Game shortcut was not found."}' end
   game.language=req.language
-  local rows,foundRows={},{};local existing=scanCache[appid] and scanCache[appid].row
+  local rows,foundRows={},{}
   local function add(row)
     if type(row)=='table' and row.achievements and #row.achievements>0 and
       (row.source=='phalk-local' or row.source=='gog' or row.source=='epic' or row.source=='retroachievements') then
       rows[row.source]=true;foundRows[row.source]=row
     end
   end
-  if scanLanguage==req.language then add(existing) end
+  add(existing)
   if not rows['phalk-local'] then
     local config=localConfig()
     local good,row=pcall(function() return require('local_achievements').find(game,config['steamshortcut_'..appid]) end)
     if good then add(row) end
   end
   if not game.steam_appid then
-    if not rows.gog then local good,row=pcall(FindGOGAchievements,game,req.account);if good then add(row) end end
-    if not rows.epic then local good,row=pcall(FindEpicAchievements,game,req.account);if good then add(row) end end
+    local provider=require('phalk_config').storeShortcut(game)
+    if provider~='epic' and not rows.gog then local good,row=pcall(FindGOGAchievements,game,req.account);if good then add(row) end end
+    if provider~="gog" and not rows.epic then local good,row=pcall(FindEpicAchievements,game,req.account);if good then add(row) end end
     if not rows.retroachievements then local good,row=pcall(FindRetroAchievements,game,req.account,false,nil,true);if good then add(row) end end
   end
   local sources={};local labels={['phalk-local']='Local',gog='GOG',epic='Epic Games',retroachievements='RetroAchievements (legit)'}
@@ -309,7 +312,7 @@ function DiscoverAchievementSources(payload)
   local selections=readAchievementSourceMap(req.account);local selected=selections[appid]
   local selectedAvailable=selected=='none' or selected==nil
   if selected and selected~='none' then for _,item in ipairs(sources) do if item.id==selected then selectedAvailable=true;break end end end
-  if #sources==0 or not selectedAvailable then selections[appid]='none';writeAchievementSourceMap(req.account,selections) end
+  if not selectedAvailable then selections[appid]=nil;writeAchievementSourceMap(req.account,selections) end
   local savedSources={};for _,item in ipairs(sources) do savedSources[#savedSources+1]={id=item.id,label=item.label} end
   all[appid]={language=req.language,at=os.time(),sources=savedSources};writeSourceDiscovery(req.account,all)
   return json.encode({sources=sources,selected=selectedAchievementSource(req.account,appid) or detectedSource(sources)})
@@ -325,7 +328,7 @@ function GetCachedAchievementSources(payload)
   if not ok or type(req)~='table' or type(req.account)~='string' or not req.account:match('^%d+$') or not tostring(req.appid):match('^%d+$') then return '{"error":"Invalid game."}' end
   local appid=string.format('%.0f',tonumber(req.appid));local cached=readSourceDiscovery(req.account)[appid]
   local selected=selectedAchievementSource(req.account,appid)
-  local row=scanCache[appid] and scanCache[appid].row
+  local row=scanAccount==req.account and scanLanguage==req.language and scanCache[appid] and scanCache[appid].row
   local labels={['phalk-local']='Local',gog='GOG',epic='Epic Games',retroachievements='RetroAchievements (legit)'}
   if not selected and type(row)=='table' and labels[row.source] then selected=row.source end
   local sources={}
@@ -428,6 +431,7 @@ function ScanLocal(payload)
       local id=string.format('%.0f',tonumber(game.appid) or 0)
       if wanted[id] and (game.steam_appid or tonumber(id)>=2147483648) then
         game.language=request.language
+        local provider=require('phalk_config').storeShortcut(game)
         local signature=table.concat({game.name or '',game.exe or '',game.start_dir or '',game.launch_options or ''},'\0')
         local cached=scanCache[id]
         local now=os.time()
@@ -494,7 +498,8 @@ function ScanLocal(payload)
           valid,found=pcall(function()
             local row=local_reader.find(game,config['steamshortcut_'..id])
             if (row and row.source=='phalk-local') or source=='phalk-local' or game.steam_appid then return row end
-              return FindGOGAchievements(game,request.account) or row
+            if provider=='epic' then return row end
+            return FindGOGAchievements(game,request.account) or row
           end)
           if valid then
             if source=='phalk-local' and not found then found=previous end
@@ -507,7 +512,7 @@ function ScanLocal(payload)
         end
         local fallback=valid and not game.steam_appid and not localOnly and
           (not found or found.source=='local-template' or found.source=='local-progress')
-        if fallback and (force or not cached.lastEpic or now>=cached.lastEpic+(running and 60 or 300)) then
+        if fallback and provider~='gog' and (force or not cached.lastEpic or now>=cached.lastEpic+(running and 60 or 300)) then
           cached.lastEpic=now
           local ok,row=pcall(FindEpicAchievements,game,request.account)
           if ok and row then cached.row=row;found=row end
@@ -590,13 +595,24 @@ local frontend = [==========[
     const entries=items.filter(a=>Array.isArray(a)&&a.length===4).map(([id,name,icon,locked])=>({id:String(id||''),name:String(name||''),icon:achievementIcon(icon),locked:achievementIcon(locked)}));
     return {at,entries,hasIcons:entries.some(a=>a.icon||a.locked),byId:uniqueIndex(entries,a=>apiKey(a.id)),byName:uniqueIndex(entries,a=>matchName(a.name))};
   }
+  function officialIconKey(native){
+    return 'PhalkLocalAchievements.definitions.v1.official-icons.'+languageKey()+native;
+  }
   function getOfficial(native){
-    if(!native)return undefined;
-    if(!officialIcons.has(native)){
-      let record;try{const data=JSON.parse(localStorage.getItem(officialCachePrefix+native)||'null');if(Number.isFinite(data?.at)&&Array.isArray(data.items))record=officialRecord(data.at,data.items);}catch{}
-      officialIcons.set(native,record);
-    }
-    return officialIcons.get(native);
+    if(!native)return;
+    const state=frontendCache('definitions');
+    if(!state)return;
+    const key=officialIconKey(native);
+    const memory=officialIcons.get(native);
+    if(memory?.state===state&&memory.key===key)return memory.record;
+    if(!state.loaded)return;
+    const saved=readFrontendCache('definitions',key);
+    if(!Array.isArray(saved?.items)||!Number.isFinite(saved.at)||
+        Date.now()-saved.at>=7*86400000||saved.at>Date.now()+1000)return;
+    const record=officialRecord(saved.at,saved.items);
+    if(!record.hasIcons)return;
+    officialIcons.set(native,{state,key,record});
+    return record;
   }
   function officialFromSchema(schema){
     if(!Array.isArray(schema?.groups))throw Error('Invalid Steam achievement schema');
@@ -647,7 +663,20 @@ local frontend = [==========[
     const id=viewedApp(),row=rows.get(id);if(!row||!row.achievements.length)return;
     const native=['ra-template','retroachievements'].includes(row.source)?undefined:officialApp(id),record=getOfficial(native),old=schemaCache.get(id);
     if(old&&(old.native!==native||old.official!==record))publishOfficialRow(id,available||queryClients());
-    if(!native||officialInflight.has(native)||Date.now()<(officialRetry.get(native)||0))return;
+    if(!native)return;
+    const state=frontendCache('definitions');
+    if(!state)return;
+    if(!state.loaded){
+      if(Date.now()>=state.retryAfter){
+        loadFrontendCache('definitions').then(loaded=>{
+          if(loaded&&frontendCacheActive(loaded))refreshOfficialIcons();
+        });
+      }
+      if(state.loading||Date.now()>=state.retryAfter)return;
+    }
+    const key=officialIconKey(native);
+    const requestKey=state.account+':'+key;
+    if(officialInflight.has(requestKey)||Date.now()<(officialRetry.get(requestKey)||0))return;
     if(record&&Date.now()-record.at<(record.hasIcons?7*86400000:3600000))return;
     const task=Promise.resolve().then(async()=>{
       if(stopped||viewedApp()!==id||officialApp(id)!==native)return;
@@ -673,12 +702,16 @@ local frontend = [==========[
       if(!schema||!Array.isArray(schema.groups))throw Error('Steam achievement schema unavailable');
       if(schema.appid!=null&&Number(schema.appid)!==native)throw Error('Unexpected Steam achievement AppID');
       const items=officialFromSchema({...schema,appid:schema?.appid??native}),next=officialRecord(Date.now(),items);
-      officialIcons.set(native,next);officialRetry.delete(native);
-      try{localStorage.setItem(officialCachePrefix+native,JSON.stringify({at:next.at,items}));}catch{}
+      if(!frontendCacheActive(state)||key!==officialIconKey(native))return;
+      officialIcons.set(native,{state,key,record:next});
+      officialRetry.delete(requestKey);
+      if(next.hasIcons&&writeFrontendCache('definitions',key,{at:next.at,items})){
+        flushFrontendCache(state);
+      }
       for(const [shortcut] of rows)if(officialApp(shortcut)===native)publishOfficialRow(shortcut,clients);
       log('Official achievement icons',native,items.filter(a=>a[2]||a[3]).length);
-    }).catch(e=>{officialRetry.set(native,Date.now()+30000);log('Official achievement icons unavailable',native,e);}).finally(()=>officialInflight.delete(native));
-    officialInflight.set(native,task);
+    }).catch(e=>{officialRetry.set(requestKey,Date.now()+30000);log('Official achievement icons unavailable',native,e);}).finally(()=>officialInflight.delete(requestKey));
+    officialInflight.set(requestKey,task);
   }
   async function steamTemplateRow(id,stillRelevant){
     if(id<0x80000000)return;
@@ -711,10 +744,8 @@ local frontend = [==========[
       if(!native){log('No unique Steam equivalent found for achievement template',term);return;}
     }
     if(!stillRelevant())return;
-    const key=templateCachePrefix+languageKey()+native,now=Date.now();let cached;
-    try{cached=JSON.parse(localStorage.getItem(key)||'null');}catch{}
-    let items=Array.isArray(cached?.items)?cached.items:undefined;
-    if(!items?.length||now-(Number(cached.at)||0)>=7*86400000){
+    let items;
+    {
       try{
         let schema;
         for(const suffix of ['schema_v2','schema']){
@@ -738,7 +769,7 @@ local frontend = [==========[
           return {id:String(a.api_name||''),name:String(a.name||''),description:String(a.description||''),hidden:!!a.hidden,
             icon:official?.[2],icon_locked:official?.[3]};
         }).filter(item=>item.id&&item.name);
-        if(items.length){try{localStorage.setItem(key,JSON.stringify({at:now,items}));}catch{}}else log('Steam achievement schema contains no named achievements',native);
+        if(!items.length)log('Steam achievement schema contains no named achievements',native);
       }catch(error){log('Steam achievement template unavailable',native,error);}
     }
     return items?.length?steamTemplateFromItems(id,native,items):undefined;
@@ -828,6 +859,49 @@ local frontend = [==========[
     });
     if(options)setOptions.call(observer,options);
   }
+  const nativeQueryWrites=new Map();
+
+  function nativeQueryData(client,key){
+    if(typeof client.getQueryState==='function')return client.getQueryState(key)?.data;
+    if(typeof client.getQueryData==='function')return client.getQueryData(key);
+    return client.getQueryCache?.().find?.({queryKey:key,exact:true})?.state?.data;
+  }
+
+  function writeNativeQuery(client,key,data){
+    if(stopped)return;
+    let records=nativeQueryWrites.get(client);
+    if(!records)nativeQueryWrites.set(client,records=new Map());
+    const k=JSON.stringify(key),current=nativeQueryData(client,key);
+    const currentText=JSON.stringify(current),nextText=JSON.stringify(data);
+    if(currentText===nextText)return;
+    let record=records.get(k);
+    if(!record||currentText!==record.writtenText){
+      record={key,original:current,writtenText:nextText};
+      records.set(k,record);
+    }else record.writtenText=nextText;
+    client.setQueryData(key,data);
+    record.writtenText=JSON.stringify(nativeQueryData(client,key));
+  }
+
+  function restoreNativeQuery(client,key){
+    const records=nativeQueryWrites.get(client),k=JSON.stringify(key);
+    const record=records?.get(k);
+    if(!record)return;
+    records.delete(k);
+    if(!records.size)nativeQueryWrites.delete(client);
+    try{
+      if(JSON.stringify(nativeQueryData(client,key))!==record.writtenText)return;
+      if(record.original!==undefined)client.setQueryData(key,record.original);
+      else client.removeQueries?.({queryKey:key,exact:true});
+    }catch(error){log('Native query restore',k,error);}
+  }
+
+  function restoreAllNativeQueries(){
+    for(const [client,records] of nativeQueryWrites){
+      for(const record of records.values())restoreNativeQuery(client,record.key);
+    }
+  }
+
   function setQuery(client,value,index) {
     const {key,k,data,text}=value,old=pinned.get(k);
     if(old!==value)pinned.set(k,value);
@@ -836,9 +910,41 @@ local frontend = [==========[
         for(const observer of client.getQueryCache?.().find?.({queryKey:key,exact:true})?.observers||[])watchAchievementIconObserver(observer);
       }
       const prior=typeof client.getQueryState==='function'?client.getQueryState(key)?.data:index?.get(k)?.state?.data;
-      if(prior!==data&&JSON.stringify(prior)!==text)client.setQueryData(key,data);
+      if(prior!==data&&JSON.stringify(prior)!==text)writeNativeQuery(client,key,data);
     } catch {}
   }
+  const nativeProgressWrites=new Map();
+
+  function writeNativeProgress(progress,key,value){
+    let records=nativeProgressWrites.get(progress);
+    if(!records)nativeProgressWrites.set(progress,records=new Map());
+    const current=progress.get(key);
+    let record=records.get(key);
+    if(!record||current!==record.written||JSON.stringify(current)!==record.writtenText){
+      record={original:current,hadOriginal:progress.has(key)};
+      records.set(key,record);
+    }
+    progress.set(key,value);
+    record.written=progress.get(key);
+    record.writtenText=JSON.stringify(record.written);
+  }
+
+  function restoreNativeProgress(id){
+    for(const [progress,records] of nativeProgressWrites){
+      for(const [key,record] of records){
+        if(id!==undefined&&(Number(key)>>>0)!==(Number(id)>>>0))continue;
+        records.delete(key);
+        try{
+          const current=progress.get(key);
+          if(current!==record.written||JSON.stringify(current)!==record.writtenText)continue;
+          if(record.hadOriginal)progress.set(key,record.original);
+          else progress.delete(key);
+        }catch(error){log('Native progress restore',key,error);}
+      }
+      if(!records.size)nativeProgressWrites.delete(progress);
+    }
+  }
+
   function updateNative() {
     if (stopped) return;
     try {
@@ -856,7 +962,19 @@ local frontend = [==========[
         const q=compiledRow(id,user,row);
         for(const client of available)for(const value of q.entries)setQuery(client,value,indexes.get(client));
         const progress=window.appAchievementProgressCache?.m_achievementProgress?.mapCache;
-        if (progress?.set) { const t=Math.floor(Date.now()/1000); for(const n of [id>>>0,id|0]) { const old=progress.get?.(n); if(old?.unlocked===q.unlocked && old?.total===q.total && old?.vetted===true) continue; progress.set(n,{appid:n,unlocked:q.unlocked,total:q.total,percentage:q.total?q.unlocked/q.total*100:0,all_unlocked:q.total>0&&q.unlocked===q.total,cache_time:t,vetted:true}); } }
+        if(progress?.set){
+          const t=Math.floor(Date.now()/1000);
+          for(const n of new Set([id>>>0,id|0])){
+            const old=progress.get?.(n);
+            if(old?.unlocked===q.unlocked&&old?.total===q.total&&old?.vetted===true)continue;
+            writeNativeProgress(progress,n,{
+              appid:n,unlocked:q.unlocked,total:q.total,
+              percentage:q.total?q.unlocked/q.total*100:0,
+              all_unlocked:q.total>0&&q.unlocked===q.total,
+              cache_time:t,vetted:true
+            });
+          }
+        }
       }
       refreshOfficialIcons(available);
     } catch (e) { console.warn('[PhalkLocalAchievements] native cache',e); }
@@ -869,25 +987,50 @@ local frontend = [==========[
   }
   const steamManualChecks=new Map();
   const localTemplates=new Map();
-  const manualRowKey=(user,id)=>'PhalkLocalAchievements.manual.'+user+'.'+id;
+  let manualDocument;
+  function loadManualDocument(user){
+    if(stopped||!user||user!==account)return Promise.reject(Error('Steam account changed.'));
+    if(manualDocument?.user===user)return manualDocument.ready;
+    const state={user,entries:{},loaded:false};
+    manualDocument=state;
+    state.ready=rpc('GetUserDocument',{payload:JSON.stringify({
+      account:String(user),category:'manual-achievements'
+    })}).then(result=>{
+      if(!result?.ok)throw Error(result?.error||'Could not load manual achievements.');
+      if(stopped||account!==user||manualDocument!==state)throw Error('Steam account changed.');
+      state.entries={...(result.entries||{})};
+      state.loaded=true;
+      restoredRows.clear();
+      return state;
+    }).catch(error=>{
+      if(manualDocument===state)manualDocument=undefined;
+      throw error;
+    });
+    return state.ready;
+  }
+  function manualProgress(user,id){
+    if(!manualDocument?.loaded||String(manualDocument.user)!==String(user))return;
+    return manualDocument.entries[String(id)];
+  }
+  const manualDefinitionKey=(user,id)=>'PhalkLocalAchievements.definitions.v1.'+languageKey()+user+'.'+id;
+  function cacheManualDefinition(user,id,row){
+    const {unlocks,manualOptIn,...definition}=row;
+    return cacheWrite(manualDefinitionKey(user,id),definition);
+  }
   function isManualRow(row){
     return ['local-template','ra-template','steam-template'].includes(row?.source)&&row.manualEligible===true&&Array.isArray(row.achievements);
   }
-  function savedManualRow(id){
-    if(!account)return;
-    const row=cacheRead(manualRowKey(account,id))||cacheRead(rowKey(account,id))?.row;
-    if((Number(row?.appid)>>>0)!==id)return;
-    if(row?.source==='manual'){
-      return {...row,source:'legacy-manual'};
-    }
-    if(row?.source==='legacy-manual')return row;
-    if(isManualRow(row)){
-      if(row.source==='steam-template'&&row.achievements.some(item=>item.id.startsWith('ra:'))){
-        const achievements=row.achievements.filter(item=>!item.id.startsWith('ra:'));
-        return {...row,achievements,unlocks:Object.fromEntries(Object.entries(row.unlocks||{}).filter(([id])=>!id.startsWith('ra:')))};
-      }
-      return row;
-    }
+  function savedManualRow(id,user=account){
+    if(!user)return;
+    const progress=manualProgress(user,id);
+    if(!progress)return;
+    const definition=cacheRead(manualDefinitionKey(user,id));
+    if((Number(definition?.appid)>>>0)!==id||!isManualRow(definition))return;
+    if(definition.source!==progress.source||String(definition.key)!==progress.key
+        ||Number(definition.steamApp||0)!==Number(progress.steamApp||0))return;
+    const ids=new Set(definition.achievements.map(item=>item.id));
+    return {...definition,manualOptIn:progress.manualOptIn===true,
+      unlocks:Object.fromEntries(Object.entries(progress.unlocks||{}).filter(([key])=>ids.has(key)))};
   }
   function steamManualStatus(id){
     const current=steamManualChecks.get(id);
@@ -896,7 +1039,7 @@ local frontend = [==========[
     const pending=(async()=>{
       let available;
       try{
-        const data=await rpc('SteamGameDetails',{appid:id});
+        const data=await loadSteamDetails(id);
         if(typeof data?.has_achievements==='boolean')available=!data.has_achievements;
         if(available===undefined){
           const schema=await rpc('GetSteamAchievementSchema',{appid:id});
@@ -926,61 +1069,108 @@ local frontend = [==========[
     rows.delete(id);schemaCache.delete(id);restoredRows.delete(id);
     for(const [key,entry] of pinned)if(entry.id===id){
       pinned.delete(key);
-      for(const client of clients)try{
-        const current=client.getQueryData?.(entry.key)??client.getQueryState?.(entry.key)?.data;
-        if(!force&&JSON.stringify(current)!==entry.text)continue;
-        if(reset&&typeof client.removeQueries==='function'){
-          client.removeQueries({queryKey:entry.key,exact:true});
-          continue;
+    }
+    for(const [client,records] of nativeQueryWrites){
+      for(const record of records.values()){
+        if(record.key[0]==='achievements'&&(Number(record.key[1])>>>0)===id){
+          restoreNativeQuery(client,record.key);
         }
-        const appid=Number(entry.key[1])>>>0,suffix=entry.key[2];
-        let empty;
-        if(suffix==='schema'||suffix==='schema_v2')empty={appid,language:installLanguage||'english',groups:[],schema_hash:0,schema_version:0};
-        else if(suffix==='globalpercentages')empty={percentages:{}};
-        else if(suffix==='user_achievements')empty={appid,steamid:entry.key[3]||'',achievements:{},groups:{},schema_hash:0};
-        if(empty)client.setQueryData?.(entry.key,empty);
-      }catch{}
+      }
     }
-    const progress=window.appAchievementProgressCache?.m_achievementProgress?.mapCache;
-    for(const key of new Set([id>>>0,id|0])){
-      const value=progress?.get(key);
-      if(row&&value?.total===row.achievements.length&&value.unlocked===Object.keys(row.unlocks||{}).length)progress.delete(key);
-    }
+    restoreNativeProgress(id);
     publishLibraryData();
   }
-  function saveManualRow(id,row,user=account){
+  async function writeManualProgress(user,id,row){
+    try{
+      const state=await loadManualDocument(user);
+      if(stopped||account!==user||manualDocument!==state)return false;
+      const result=await rpc('SetUserDocumentEntry',{payload:JSON.stringify({
+        account:String(user),category:'manual-achievements',key:String(id),action:'set',
+        value:{source:row.source,key:String(row.key),steamApp:Number(row.steamApp)||0,
+          manualOptIn:row.manualOptIn===true,unlocks:row.unlocks||{}}
+      })});
+      if(!result?.ok)throw Error(result?.error||'Could not save manual achievements.');
+      if(stopped||account!==user||manualDocument!==state)return false;
+      state.entries[String(id)]=result.value;
+      return true;
+    }catch(error){
+      log('Manual achievement storage',error);
+      return false;
+    }
+  }
+  async function saveManualRow(id,row,user=account){
     const current=rows.get(id);
     if(stopped||!user||user!==account||(current&&!isManualRow(current)))return false;
     if(id<0x80000000&&steamManualChecks.get(id)?.value!==true)return false;
     if(row.source==='local-template'&&!localTemplates.has(id))return false;
-    if(!cacheWrite(manualRowKey(user,id),row))return false;
+    if(!await writeManualProgress(user,id,row))return false;
+    if(stopped||account!==user)return false;
+    const saved=manualProgress(user,id);
+    if(!saved||saved.source!==row.source||saved.key!==String(row.key))return false;
+    row={...row,manualOptIn:saved.manualOptIn===true,unlocks:{...saved.unlocks}};
+    cacheManualDefinition(user,id,row);
     if(row.manualOptIn){
       rows.set(id,row);schemaCache.delete(id);runningSessions.delete(id);
       clearTimeout(nativeTimer);updateNative();publishLibraryData();
     }else{unpublishManualRow(id);clearTimeout(nativeTimer);updateNative();}
     return true;
   }
-  function setManualAchievement(id,achievementId,unlocked,when){
-    const row=rows.get(id);
-    if(!isManualRow(row)||!row.manualOptIn||!row.achievements.some(item=>item.id===achievementId))return false;
-    const unlocks={...(row.unlocks||{})};
-    if(!unlocked)delete unlocks[achievementId];
-    else {const time=when?new Date(when).getTime():Date.now();unlocks[achievementId]=Number.isFinite(time)?Math.floor(time/1000):Math.floor(Date.now()/1000);}
-    return saveManualRow(id,{...row,unlocks});
+  async function setManualAchievement(id,achievementId,unlocked,when){
+    const user=account,row=rows.get(id);
+    if(stopped||!user||!isManualRow(row)||!row.manualOptIn
+        ||!row.achievements.some(item=>item.id===achievementId))return false;
+    try{
+      const state=await loadManualDocument(user);
+      if(stopped||account!==user||manualDocument!==state)return false;
+      const time=when?new Date(when).getTime():Date.now();
+      const result=await rpc('SetUserDocumentEntry',{payload:JSON.stringify({
+        account:String(user),category:'manual-achievements',key:String(id),
+        action:'unlock',source:row.source,sourceKey:String(row.key),
+        achievementId:String(achievementId),unlocked:!!unlocked,
+        time:Number.isFinite(time)?Math.floor(time/1000):Math.floor(Date.now()/1000)
+      })});
+      if(!result?.ok)throw Error(result?.error||'Could not save achievement.');
+      if(stopped||account!==user||manualDocument!==state)return false;
+      state.entries[String(id)]=result.value;
+      const current=rows.get(id);
+      if(isManualRow(current)&&current.source===result.value.source
+          &&String(current.key)===result.value.key){
+        rows.set(id,{...current,manualOptIn:result.value.manualOptIn,
+          unlocks:{...result.value.unlocks}});
+        schemaCache.delete(id);
+        runningSessions.delete(id);
+        clearTimeout(nativeTimer);updateNative();publishLibraryData();
+      }
+      return true;
+    }catch(error){
+      log('Manual achievement unlock',error);
+      return false;
+    }
   }
   const manualLookups=new Map();
-  function observeLocalAchievementSource(id,row){
+  async function observeLocalAchievementSource(id,row){
+    const user=account;
+    if(stopped||!user)return false;
+    await loadManualDocument(user);
+    if(stopped||account!==user)return false;
     if(row.source==='local-template'){
-      const previous=localTemplates.get(id),saved=savedManualRow(id);
+      const previous=localTemplates.get(id),saved=manualProgress(account,id);
       const ids=new Set(row.achievements.map(item=>item.id));
-      const template={...row,manualOptIn:saved?.source==='local-template'&&saved.manualOptIn===true,
-        unlocks:saved?.source==='local-template'?Object.fromEntries(Object.entries(saved.unlocks||{}).filter(([id])=>ids.has(id))):{}};
+      const matches=saved?.source==='local-template'&&saved.key===String(row.key);
+      const template={...row,manualOptIn:matches&&saved.manualOptIn===true,
+        unlocks:matches?Object.fromEntries(Object.entries(saved.unlocks||{}).filter(([id])=>ids.has(id))):{}};
       localTemplates.set(id,template);
       if(!previous||!sameRow(previous,template))manualLookups.delete(id);
       const current=rows.get(id);
       if(current?.source==='phalk-local'||isManualRow(current)&&current.source!=='local-template')unpublishManualRow(id,true);
       if(rows.get(id)?.source==='local-progress')rows.delete(id);
-      if(template.manualOptIn&&!sameRow(rows.get(id),template))return saveManualRow(id,template);
+      cacheManualDefinition(user,id,template);
+      if(template.manualOptIn&&!sameRow(rows.get(id),template)){
+        rows.set(id,template);
+        schemaCache.delete(id);
+        runningSessions.delete(id);
+        return true;
+      }
       return false;
     }
     if(['gog','epic','retroachievements'].includes(row.source)){
@@ -990,12 +1180,12 @@ local frontend = [==========[
       return false;
     }
     if(row.source!=='phalk-local'&&row.source!=='local-progress')return false;
-    const prior=localTemplates.delete(id),saved=savedManualRow(id);
+    const prior=localTemplates.delete(id),saved=manualProgress(account,id);
     if(prior||saved?.source==='local-template'&&saved.manualOptIn){
       manualLookups.delete(id);
       if(isManualRow(rows.get(id)))unpublishManualRow(id);
       if(saved?.source==='local-template'&&saved.manualOptIn){
-        cacheWrite(manualRowKey(account,id),{...saved,manualOptIn:false});
+        await writeManualProgress(user,id,{...saved,manualOptIn:false});
       }
     }
     if(row.source==='local-progress'){
@@ -1025,9 +1215,11 @@ local frontend = [==========[
     const record={key,pending:true,until:0,interactive};
     manualLookups.set(id,record);
     record.task=Promise.resolve().then(async()=>{
+      await loadManualDocument(user);
+      if(!current())return {state:'unavailable'};
       const row=rows.get(id);
       if(row&&!isManualRow(row))return {state:'other'};
-      const saved=savedManualRow(id);
+      const saved=manualProgress(user,id);
       if(id<0x80000000){
         const allowed=await steamManualStatus(id);
         if(allowed!==true)return {state:allowed===false?'official':'unavailable'};
@@ -1037,7 +1229,8 @@ local frontend = [==========[
         if(!current()||!Array.isArray(local))return {state:'unavailable'};
         const found=local.find(item=>(Number(item?.appid)>>>0)===id);
         if(found){
-          observeLocalAchievementSource(id,found);
+          await observeLocalAchievementSource(id,found);
+          if(!current())return {state:'unavailable'};
           if(found.source==='local-template')return {state:'matched',row:localTemplates.get(id)};
           if(['phalk-local','gog','epic','retroachievements'].includes(found.source)){
             rows.set(id,found);persistRow(user,id,found);
@@ -1052,8 +1245,16 @@ local frontend = [==========[
           if(!current())return {state:'unavailable'};
           if(rows.get(id)?.source==='ra-template')unpublishManualRow(id);
           const ids=new Set(steam.achievements.map(item=>item.id));
-          return {state:'matched',row:{...steam,manualOptIn:saved?.source==='steam-template'&&saved.manualOptIn===true,
-            unlocks:saved?.source==='steam-template'?Object.fromEntries(Object.entries(saved.unlocks||{}).filter(([id])=>ids.has(id))):{}}};
+          const progress=manualProgress(user,id);
+          const matches=progress?.source==='steam-template'&&progress.key===String(steam.key);
+          const resolved={...steam,manualOptIn:matches&&progress.manualOptIn===true,
+            unlocks:matches?Object.fromEntries(Object.entries(progress.unlocks||{}).filter(([id])=>ids.has(id))):{}};
+          cacheManualDefinition(user,id,resolved);
+          if(resolved.manualOptIn){
+            rows.set(id,resolved);schemaCache.delete(id);
+            clearTimeout(nativeTimer);updateNative();publishLibraryData();
+          }
+          return {state:'matched',row:resolved};
         }
       }
       while(current()&&(record.interactive||viewedApp()===id)){
@@ -1067,10 +1268,12 @@ local frontend = [==========[
         if(result?.state!=='matched'||!items.length)return {state:result?.state||'unavailable'};
         const achievements=items.filter(item=>item?.id&&item?.name).map(item=>({...item,id:'ra:'+item.id}));
         const ids=new Set(achievements.map(item=>item.id));
+        const progress=manualProgress(user,id);
+        const matches=progress?.source==='ra-template'&&progress.key===String(result.id);
         const resolved={appid:String(id),source:'ra-template',key:String(result.id),steamApp:officialApp(id),title,manualEligible:true,
-          manualOptIn:saved?.manualOptIn!==false,achievements,
-          unlocks:Object.fromEntries(Object.entries(saved?.unlocks||{}).filter(([id])=>ids.has(id)))};
-        if(!saveManualRow(id,resolved,user))return {state:'unavailable'};
+          manualOptIn:matches?progress.manualOptIn===true:true,achievements,
+          unlocks:matches?Object.fromEntries(Object.entries(progress.unlocks||{}).filter(([id])=>ids.has(id))):{}};
+        if(!await saveManualRow(id,resolved,user))return {state:'unavailable'};
         return {state:'matched',row:resolved};
       }
       return {state:'unavailable'};
@@ -1112,12 +1315,12 @@ local frontend = [==========[
       other:'This game already has achievements from another source.',
       unavailable:'Could not check achievements. Reopen this page to retry.'
     })[result.state]));
-    function toggle(checked){
+    async function toggle(checked){
       const saved=savedManualRow(id);
       const expected=local||result.row;
       const existing=row||local||(saved?.source===expected?.source?saved:expected);
       if(!existing)return;
-      if(saveManualRow(id,{...existing,manualOptIn:checked})){setMessage('');refresh(value=>value+1);}
+      if(await saveManualRow(id,{...existing,manualOptIn:checked})){setMessage('');refresh(value=>value+1);}
       else setMessage('Could not save manual achievements.');
     }
     const items=enabled?[...row.achievements].sort((a,b)=>String(a.name).localeCompare(String(b.name))):[];
@@ -1133,9 +1336,15 @@ local frontend = [==========[
       ...visibleItems.map(item=>{
         const earned=Object.hasOwn(row.unlocks||{},item.id),value=earned?manualUnlockedAt(row.unlocks[item.id]):'';
         return h('div',{key:item.id},
-          ui.toggle(item.name,earned,checked=>{if(setManualAchievement(id,item.id,checked,value))refresh(n=>n+1);}),
+          ui.toggle(item.name,earned,async checked=>{
+            if(await setManualAchievement(id,item.id,checked,value)){setMessage('');refresh(n=>n+1);}
+            else setMessage('Could not save manual achievements.');
+          }),
           item.description?ui.status(item.description):null,
-          earned?ui.text('Unlocked at',value,next=>{if(setManualAchievement(id,item.id,true,next))refresh(n=>n+1);},{type:'datetime-local'}):null);
+          earned?ui.text('Unlocked at',value,async next=>{
+            if(await setManualAchievement(id,item.id,true,next)){setMessage('');refresh(n=>n+1);}
+            else setMessage('Could not save manual achievements.');
+          },{type:'datetime-local'}):null);
       }));
   }
 
@@ -1151,40 +1360,78 @@ local frontend = [==========[
     const x=a.unlocks||{},y=b.unlocks||{};return Object.keys(x).length===Object.keys(y).length&&Object.keys(y).every(k=>Object.hasOwn(x,k)&&x[k]===y[k]);
   }
   function rowKey(user,id){return rowPrefix+languageKey()+user+'.'+id;}
-  function persistRow(user,id,row){if(user&&id>=0x80000000&&row?.achievements?.length)cacheWrite(rowKey(user,id),{at:Date.now(),row});}
-  function migrateRows(user,apps){
-    if(languageKey())return;
-    const key='PhalkLocalAchievements.rows.v1.'+user,old=cacheRead(key);
-    if(!Array.isArray(old?.rows))return;
-    let complete=true;
-    for(const row of old.rows){const id=Number(row?.appid)>>>0;
-      if(id<0x80000000||!(apps.has(id)||apps.has(id|0))||!['phalk-local','gog','epic','retroachievements'].includes(row.source)||!row.achievements?.length)continue;
-      if(!cacheRead(rowKey(user,id)))complete=cacheWrite(rowKey(user,id),{at:old.at,row})&&complete;
-    }
-    if(complete)try{localStorage.removeItem(key);}catch{}
+  function persistRow(user,id,row){
+    if(user&&id>=0x80000000&&row?.achievements?.length&&!isManualRow(row))
+      cacheWrite(rowKey(user,id),{at:Date.now(),row});
+  }
+  function isStoreAchievementShortcut(id){
+    return window.PhalkEpicGames?.isStoreShortcut?.(id)===true||
+      window.PhalkGOG?.isStoreShortcut?.(id)===true;
   }
   function restoreRow(id){
     if(!account||!id||restoredRows.has(id))return false;
+    if(!frontendCache('achievements')?.loaded)return false;
+    const entry=cacheRead(rowKey(account,id)),row=entry?.row;
+    if(!frontendCache('definitions')?.loaded&&!row&&!entry?.empty)return false;
     const manual=savedManualRow(id);
     if(id<0x80000000&&steamManualChecks.get(id)?.value!==true)return false;
     restoredRows.add(id);
-    const entry=cacheRead(rowKey(account,id)),row=entry?.row;
     if(rows.has(id))return false;
+    if(entry?.empty===true&&entry.scanVersion===2&&!isStoreAchievementShortcut(id)&&Number.isFinite(entry.at)&&entry.at<=Date.now()){
+      scanDue.set(String(id),entry.at+300000);
+    }
     if((!row?.achievements?.length||isManualRow(row))&&isManualRow(manual)&&manual.source!=='local-template'&&manual.manualOptIn&&(manual.source!=='ra-template'||(manual.steamApp||0)===officialApp(id))){
-      if(isManualRow(row)&&!cacheRead(manualRowKey(account,id)))cacheWrite(manualRowKey(account,id),manual);
       rows.set(id,manual);
       return true;
     }
     if(!row?.achievements?.length||!['phalk-local','gog','epic','retroachievements'].includes(row.source)||(Number(row.appid)>>>0)!==id)return false;
     rows.set(id,row);
-    scanDue.set(String(id),Math.min(Date.now()+300000,(Number(entry.at)||0)+300000));
+    // Restore store progress immediately, then verify it once in this session.
+    if(row.source!=='epic'&&row.source!=='gog'){
+      scanDue.set(String(id),Math.min(Date.now()+300000,(Number(entry.at)||0)+300000));
+    }
     return true;
   }
   function prepareSelected(id=viewedApp(),silent=false){
     const apps=window.appStore?.m_mapApps,user=(window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.();
     if(!apps?.size||!user)return;
-    if(account!==user){for(const id of rows.keys())unpublishManualRow(id,id<0x80000000);retroSettingsGeneration++;runningSessions.clear();localExitScans.clear();rows.clear();pinned.clear();schemaCache.clear();scanDue.clear();restoredRows.clear();activityAttempted.clear();localTemplates.clear();account=user;selectedScan=undefined;migrateRows(user,apps);}
-    if(id>0&&id<0x80000000&&savedManualRow(id)?.manualOptIn){
+    if(account!==user){
+      for(const id of [...rows.keys()])unpublishManualRow(id,true,true);
+      restoreAllNativeQueries();
+      restoreNativeProgress();
+      retroSettingsGeneration++;
+      runningSessions.clear();localExitScans.clear();rows.clear();pinned.clear();
+      officialIcons.clear();officialRetry.clear();
+      schemaCache.clear();scanDue.clear();restoredRows.clear();activityAttempted.clear();localTemplates.clear();
+      resetNativeActivity?.();
+      manualLookups.clear();
+      manualDocument=undefined;
+      account=user;selectedScan=undefined;
+    }
+    const preferenceUser=String(user);
+    for(const namespace of ['achievements','definitions']){
+      const state=frontendCache(namespace);
+      if(state&&!state.loaded&&!state.loading&&Date.now()>=state.retryAfter){
+        loadFrontendCache(namespace).then(loaded=>{
+          if(loaded?.loaded&&!stopped&&account===user&&frontendCacheActive(loaded)){
+            restoredRows.clear();
+            prepareSelected(viewedApp(),silent);
+          }
+        });
+      }
+    }
+    if(preferenceState?.user!==preferenceUser){
+      loadPreferences(preferenceUser).then(()=>{
+        if(!stopped&&currentSteamAccount()===preferenceUser&&linksReady&&qolSettings.autoLink)
+          autoLinkViewed();
+      }).catch(error=>log('Preferences storage',error));
+    }
+    if(manualDocument?.user!==user){
+      loadManualDocument(user).then(()=>{
+        if(!stopped&&account===user)prepareSelected(viewedApp(),silent);
+      }).catch(error=>log('Manual achievement storage',error));
+    }
+    if(id>0&&id<0x80000000&&manualProgress(user,id)?.manualOptIn){
       const check=steamManualChecks.get(id);
       if(!check?.pending&&(!check||Date.now()>=check.until)){
         steamManualStatus(id).then(available=>{if(!stopped&&account===user&&available===true)prepareSelected(id,silent);});
@@ -1192,7 +1439,7 @@ local frontend = [==========[
     }
     if(id>0&&(apps.has(id)||apps.has(id|0))&&restoreRow(id)){
       clearTimeout(nativeTimer);
-      if(silent)nativeTimer=setTimeout(updateNative,0);
+      if(silent&&!['epic','gog'].includes(rows.get(id)?.source))nativeTimer=setTimeout(updateNative,0);
       else {updateNative();publishLibraryData();}
     }
     publishNativeActivity?.(id);
@@ -1260,6 +1507,9 @@ local frontend = [==========[
     const running=runningShortcuts();
     const order=id=>Number(running.has(id))*2+Number(id===Number(viewedApp()));
     const orderedIds=preferred?[preferred].filter(id=>ids.includes(id)):[...ids].sort((a,b)=>order(b)-order(a));
+    await loadFrontendCache('achievements');
+    if(stopped||currentSteamAccount()!==String(user))
+      throw Error('The active Steam account changed during the test.');
     let choices=orderedIds.map(id=>{
       const entry=cacheRead(rowKey(user,id));
       return candidate(id,account===user&&rows.get(id)||entry?.row);
@@ -1328,7 +1578,8 @@ local frontend = [==========[
         const active=runningShortcuts(true),toasts=[];let changed=false;
         for(const row of result){const id=Number(row?.appid)>>>0,session=sessions.get(id);
           if(!session||session!==runningSessions.get(id)||!active.has(id)||!row)continue;
-          changed=observeLocalAchievementSource(id,row)||changed;
+          changed=(await observeLocalAchievementSource(id,row))||changed;
+          if(stopped||account!==user)return;
           if(row.source==='local-template'||row.source==='local-progress'||!row.achievements?.length)continue;
           for(const a of observeRunningRow(id,row,session)){
               if(qolSettings.achievementToasts)toasts.push([id,row,a]);
@@ -1353,13 +1604,30 @@ local frontend = [==========[
       const selected=String(targetId??(viewedApp()||'')),now=Date.now(), changed=targetId===undefined&&selected!==selectedScan;
       if(targetId===undefined)selectedScan=selected;
       const candidate=Number(selected)>>>0, isShortcut=candidate>=0x80000000&&(apps.has(candidate)||apps.has(candidate|0));
-      if(candidate>0&&candidate<0x80000000&&!rows.has(candidate))manualTemplate(candidate);
+      if(isShortcut){
+        await loadFrontendCache('achievements');
+        if(stopped||account!==user)return;
+        if(restoreRow(candidate))updateNative();
+      }
+      if(!rows.has(candidate))await loadManualDocument(user);
+      if(stopped||account!==user)return;
+      if(candidate>0&&!rows.has(candidate)&&manualProgress(user,candidate)?.manualOptIn)manualTemplate(candidate);
+      else if(candidate>0&&candidate<0x80000000&&!rows.has(candidate))manualTemplate(candidate);
       const batch=[],running=runningShortcuts(true);
-      if(isShortcut&&(force||changed||now>=(scanDue.get(selected)||0)))batch.push(selected);
+      const recheckStore=changed&&isStoreAchievementShortcut(candidate)&&
+        !rows.has(candidate)&&!activityAttempted.has(candidate);
+      if(isShortcut&&(force||recheckStore||(changed&&running.has(candidate))||now>=(scanDue.get(selected)||0)))batch.push(selected);
       if(candidate>0&&candidate<0x80000000&&steamManualChecks.get(candidate)?.value===true&&
           (localTemplates.has(candidate)||rows.get(candidate)?.source==='phalk-local'||rows.get(candidate)?.source==='local-progress')&&
           (force||changed||now>=(scanDue.get(selected)||0)))batch.push(selected);
-      if(!batch.length){delay=2000;return;}
+      if(!batch.length){
+        if(isShortcut&&!activityAttempted.has(candidate)){
+          activityAttempted.add(candidate);
+          publishLibraryData();
+        }
+        delay=2000;
+        return;
+      }
       attemptedBatch=batch;attemptedAccount=user;const started=Date.now();
       const data=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:batch,includeInstalled:true,force:force===true||changed&&batch.includes(selected),focused:changed&&batch.includes(selected),running:running.has(candidate)&&batch.includes(selected)})});
       if(stopped||account!==user)return;
@@ -1370,7 +1638,8 @@ local frontend = [==========[
         const id=Number(row.appid)>>>0;
         if(!batch.includes(String(id)))continue;
         found.add(String(id));
-        if(observeLocalAchievementSource(id,row))count++;
+        if(await observeLocalAchievementSource(id,row))count++;
+        if(stopped||account!==user)return;
         if(!row.achievements?.length)continue;
         if(['phalk-local','gog','epic','retroachievements'].includes(row.source)){
           persistRow(user,id,row);
@@ -1378,10 +1647,15 @@ local frontend = [==========[
         }
       }
       const selectedId=Number(selected)>>>0;
-      if(batch.includes(selected)&&!found.has(selected)&&(!rows.has(selectedId)||isManualRow(rows.get(selectedId))))manualTemplate(selectedId);
+      if(batch.includes(selected)&&!found.has(selected)&&(!rows.has(selectedId)||isManualRow(rows.get(selectedId)))){
+        if(isShortcut&&!rows.has(selectedId))cacheWrite(rowKey(user,selectedId),{at:Date.now(),empty:true,scanVersion:2});
+        manualTemplate(selectedId);
+      }
       for(const id of batch)scanDue.set(id,Date.now()+(localTemplates.has(Number(id))?10000:300000));
       log('Scanned',batch.length,'shortcuts in',Date.now()-started,'ms; changed',count);
-      if(count){clearTimeout(nativeTimer);updateNative();publishLibraryData();}
+      if(count||found.has(selected)&&['epic','gog'].includes(rows.get(selectedId)?.source)){
+        clearTimeout(nativeTimer);updateNative();publishLibraryData();
+      }
       delay=2000;
     } catch(e) { console.warn('[PhalkLocalAchievements] scan',e);delay=5000; }
     finally { busy=false;let ready=false;for(const raw of account===attemptedAccount?attemptedBatch:[]){const id=Number(raw)>>>0;if(!activityAttempted.has(id)){activityAttempted.add(id);ready=true;}}if(ready&&!stopped)publishLibraryData();if(!stopped) scanTimer=setTimeout(scan,priorityPending?0:delay); }

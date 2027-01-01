@@ -8,6 +8,8 @@ local loginUrl='https://auth.gog.com/auth?client_id='..clientId..'&redirect_uri=
 local tokenUrl='https://auth.gog.com/token'
 local clientUrl='https://www.gogdb.org/data/products/%s/product.json'
 local achievementUrl='https://gameplay.gog.com/clients/%s/users/%s/achievements?locale=%s'
+local storage=require('Storage')
+local negativePath=storage.path('cache','gog','no-achievements.json')
 local accountStates,clientCache,negativeCache={},{},nil
 
 local validAccount = config.validAccount
@@ -101,6 +103,8 @@ local function getClientId(productId)
   return id,confirmed
 end
 local function product(game)
+  local provider,name=config.storeShortcut(game)
+  if provider=='gog' then return name end
   local launch=tostring(game.launch_options or'')
   local id=launch:match('[?&]appName=(%d+)')or launch:match('goggalaxy://opengameview/(%d+)')or launch:match('goggalaxy://launch/(%d+)')or launch:match('/gameId=(%d+)')
   if id then return id end
@@ -128,7 +132,7 @@ end
 local function negatives()
   if negativeCache then return negativeCache end
   negativeCache={}
-  local file=config.path('gog-no-achievements.json')
+  local file=negativePath
   if not fs.is_file(file)then return negativeCache end
   local raw=utils.read_file(file);if type(raw)~='string'then return negativeCache end
   local ok,data=pcall(json.decode,raw);if ok and type(data)=='table'then negativeCache=data end
@@ -136,9 +140,8 @@ local function negatives()
 end
 local function rememberNegative(user,productId)
   local data=negatives();if type(data[user])~='table'then data[user]={}end
-  data[user][productId]=true
-  if not fs.is_directory(config.dir)then fs.create_directories(config.dir)end
-  utils.write_file(config.path('gog-no-achievements.json'),json.encode(data))
+  data[user][productId]=os.time()
+  storage.writeJson(negativePath,data)
 end
 function ResetGOGAchievementSearch(appid,game)
   local data,changed=negatives(),false
@@ -146,7 +149,7 @@ function ResetGOGAchievementSearch(appid,game)
     if type(items)=='table'and items[appid]then items[appid]=nil;changed=true;if not next(items)then data[user]=nil end end
   end
   if type(game)=='table' then local productId=product(game);if productId then clientCache[productId]=nil end end
-  if changed then if not fs.is_directory(config.dir)then fs.create_directories(config.dir)end;return utils.write_file(config.path('gog-no-achievements.json'),json.encode(data))==true end
+  if changed then return storage.writeJson(negativePath,data) end
   return true
 end
 
@@ -155,7 +158,7 @@ function FindGOGAchievements(game,steamAccount)
   local productId=product(game);if not productId then return nil end
   local token=state(steamAccount);if not token then return nil end
   local user=token.userId;local appid=string.format('%.0f',tonumber(game.appid)or 0);local cached=negatives()[user]
-  if type(cached)=='table'and cached[appid]then return nil end
+  if type(cached)=='table' and type(cached[appid])=='number' and os.time()-cached[appid]<86400 then return nil end
   local client,confirmedClientId=getClientId(productId)
   local _,locale=require('phalk_language')(game.language)
   local url=string.format(achievementUrl,encode(client),encode(user),locale)
@@ -178,7 +181,8 @@ function FindGOGAchievements(game,steamAccount)
   end
   if status==404 then if confirmedClientId then rememberNegative(user,appid)end;return nil end
   data=decode(res);if not data then return nil end
-  source=type(data.items)=='table'and data.items or type(data.achievements)=='table'and data.achievements or{}
+  source=data.items or data.achievements
+  if type(source)~='table' then return nil end
   if #source==0 then rememberNegative(user,appid);return nil end
   local items,unlocks,seen={},{},{}
   for _,a in ipairs(source)do
@@ -195,7 +199,7 @@ function FindGOGAchievements(game,steamAccount)
       end
     end
   end
-  if #items==0 then rememberNegative(user,appid);return nil end
+  if #items==0 then return nil end
   table.sort(items,function(a,b)return a.id<b.id end)
   return{appid=string.format('%.0f',tonumber(game.appid)or 0),source='gog',key=productId,title=game.name,achievements=items,unlocks=unlocks}
 end

@@ -5,10 +5,10 @@ import tempfile
 from lupa import luajit21
 
 root = pathlib.Path(tempfile.mkdtemp(prefix='phalk-backend-test-'))
-cartridges = root / 'millennium' / 'config' / 'steam-cartridges'
-cartridges.mkdir(parents=True)
-(cartridges / 'steam_store.json').write_text(json.dumps({'mappings': {'3000000000': {'steam_appid': 2499860, 'name': 'Game'}}}))
-(cartridges / 'library_metadata.json').write_text(json.dumps({'3000000002': {'title': 'Custom', 'description': 'Description', 'developers': ['Dev']}}))
+other_plugin = root / 'millennium' / 'config' / 'other-plugin'
+other_plugin.mkdir(parents=True)
+(other_plugin / 'steam_store.json').write_text(json.dumps({'mappings': {'3000000000': {'steam_appid': 2499860, 'name': 'Game'}}}))
+(other_plugin / 'library_metadata.json').write_text(json.dumps({'3000000002': {'title': 'Custom', 'description': 'Description', 'developers': ['Dev']}}))
 config = root / 'userdata' / '42' / 'config'
 config.mkdir(parents=True)
 (config / 'localconfig.vdf').write_text('"-1294967296" { "Playtime" "100" "Playtime2wks" "25" }')
@@ -53,15 +53,583 @@ package.preload.millennium=function()return {steam_path=function()return root en
 package.preload.http=function()return {get=function(url)if url:find('credentials.txt',1,true) then assert(url=='https://phalk.net/profiles/projects/phalklibrary-millennium/credentials.txt');return {status=200,body='twitch_client_id=downloaded-id\\ntwitch_client_secret=downloaded-secret\\n'} elseif url:find('storesearch') then return {status=200,body='{"items":[{"id":2499860,"name":"Game"}]}' } else return {status=200,body='{"2499860":{"success":true,"data":{"name":"Game","short_description":"Desc","developers":["Dev"]}}}'} end end}end''')
 lua.execute(pathlib.Path('backend/main.lua').read_bytes())
 parse = lambda value: json.loads(value.decode())
-canonical = root / 'millennium' / 'config' / 'PhalkLibrary'
-assert (canonical / '.env').read_text() == 'twitch_client_id=downloaded-id\ntwitch_client_secret=downloaded-secret\n'
-(canonical / '.env').write_text('twitch_client_id=canonical-id\ntwitch_client_secret=canonical-secret\n')
+
+upgrade_state = parse(lua.eval(b'GetUpgradeState()'))
+assert upgrade_state == {
+    'ok': True,
+    'backendComplete': True,
+    'frontendComplete': False
+}
+
+assert parse(lua.eval(b'CompleteUpgradeFrontend()'))['ok'] is True
+
+upgrade_state = parse(lua.eval(b'GetUpgradeState()'))
+assert upgrade_state == {
+    'ok': True,
+    'backendComplete': True,
+    'frontendComplete': True
+}
+
+assert parse(lua.eval(b'CompleteUpgradeFrontend()'))['ok'] is True
+
+print('Upgrade initialization, RPC state and completion idempotency passed')
+storage_root = root / 'millennium' / 'config' / 'PhalkLibrary'
+store_assets = root / 'millennium' / 'plugins' / 'PhalkNonSteamLibrary' / 'backend' / 'assets'
+store_assets.mkdir(parents=True)
+(store_assets / 'epic-games.png').write_bytes(b'epic')
+(store_assets / 'gog.png').write_bytes(b'gog')
+canonical = storage_root / 'config'
+assert (canonical / 'igdb-credentials.txt').read_text() == 'twitch_client_id=downloaded-id\ntwitch_client_secret=downloaded-secret\n'
+(canonical / 'igdb-credentials.txt').write_text('twitch_client_id=canonical-id\ntwitch_client_secret=canonical-secret\n')
 lua.execute(b"require('phalk_config').initialize()")
-assert 'canonical-id' in (canonical / '.env').read_text()
-(canonical / '.env').unlink()
+assert 'canonical-id' in (canonical / 'igdb-credentials.txt').read_text()
+(canonical / 'igdb-credentials.txt').unlink()
 lua.execute(b"require('phalk_config').initialize()")
-assert (canonical / '.env').read_text() == 'twitch_client_id=downloaded-id\ntwitch_client_secret=downloaded-secret\n'
+assert (canonical / 'igdb-credentials.txt').read_text() == 'twitch_client_id=downloaded-id\ntwitch_client_secret=downloaded-secret\n'
 print('Missing credentials are downloaded without replacing existing credentials')
+
+# Storage must isolate accounts and preserve the previous file on failure.
+lua.execute(b"""
+local storage=require('Storage')
+assert(storage.accountPath('42','test.json')~=storage.accountPath('43','test.json'))
+assert(storage.accountPath('42','test.json')~=storage.accountCachePath('42','test.json'))
+assert(not pcall(storage.accountPath,'../42','test.json'))
+assert(not pcall(storage.path,'data','..'))
+assert(not pcall(storage.path,'data','CON.txt'))
+assert(not pcall(storage.path,'unknown','test.json'))
+
+local path=storage.accountPath('42','storage-test.json')
+assert(storage.writeJson(path,{value='original'}))
+assert(storage.readJson(path).value=='original')
+
+local process=require('phalk_process')
+local move=process.move
+process.move=function() return false,'Simulated replacement failure' end
+local ok,saved=pcall(storage.writeJson,path,{value='replacement'})
+process.move=move
+assert(ok and not saved)
+assert(storage.readJson(path).value=='original')
+
+assert(storage.writeJson(path,{value='replacement'}))
+assert(storage.readJson(path).value=='replacement')
+""")
+assert not list(storage_root.rglob('*.write-*.tmp'))
+lua.execute(br"""
+local shortcuts=require('shortcuts')
+local parse=shortcuts.parse
+shortcuts.parse=function()
+  return {
+    {appid=3000000000,exe='C:/Windows/conhost.exe',icon='',launch_options='--headless -File "D:/epic-launch.ps1" launch "GameName"'},
+    {appid=3000000001,exe='C:/Windows/conhost.exe',icon='D:/custom.png',launch_options='--headless -File "D:/gog-launch.ps1" launch "123"'},
+    {appid=3000000002,exe='other.exe',launch_options='--headless -File "D:/gog-launch.ps1" launch "other"'}
+  }
+end
+local result=require('json').decode(GetFrontendCache('{"account":"42","namespace":"library"}'))
+assert(result.shortcuts.epic.GameName==3000000000)
+assert(result.shortcuts.gog['123']==3000000001 and not result.shortcuts.gog.other)
+local icons=require('json').decode(GetStoreShortcutIcons('42'))
+assert(icons['3000000000']=='epic' and not icons['3000000001'], 'Only shortcuts without a custom icon are eligible: '..tostring(icons['3000000000'])..' / '..tostring(icons['3000000001']))
+local paths=require('json').decode(GetStoreShortcutIconPaths())
+assert(paths.epic:match('epic%-games%.png$') and paths.gog:match('gog%.png$'))
+shortcuts.parse=function() return {{appid=3000000000,exe='C:/Windows/conhost.exe',icon=paths.epic,
+  launch_options='--headless -File "D:/epic-launch.ps1" launch "GameName"'}} end
+local persisted=require('json').decode(GetStoreShortcutIcons('42'))
+assert(not persisted['3000000000'], 'A persisted store icon is excluded on the next startup')
+shortcuts.parse=parse
+""")
+lua.execute(br"""
+local storage=require('Storage')
+local shortcuts=require('shortcuts')
+local parse=shortcuts.parse
+local http=package.loaded.http
+local games={
+  {appid=3000000010,exe='C:/Windows/conhost.exe',name='Renamed Epic',start_dir='',
+    launch_options='--headless "C:/Windows/powershell.exe" -File "D:/Games/Epic-launch.ps1" launch "Game.Name"'},
+  {appid=3000000011,exe='C:/Windows/conhost.exe',name='Renamed GOG',start_dir='',
+    launch_options='--headless "C:/Windows/powershell.exe" -File "D:/Games/GOG-launch.ps1" launch "12345"'}
+}
+shortcuts.parse=function()return games end
+assert(storage.writeJson(storage.accountPath('97','epic.json'),{accessToken='token',accountId='epic-user',accessExpires=os.time()+600}))
+assert(storage.writeJson(storage.accountPath('97','gog.json'),{accessToken='token',userId='gog-user',accessExpires=os.time()+600}))
+package.loaded.http={request=function(url,opts)
+  local body
+  if url:find('library/api/public/items',1,true) then
+    assert(opts.headers['Epic-Account-ID']=='epic-user')
+    body='{"records":[{"namespace":"sandbox","metadata":{"app_name":"Game.Name"}}]}'
+  elseif url:find('graphql',1,true) then
+    local req=require('json').decode(opts.data)
+    if req.variables.SandboxId=='sandbox' then
+      body='{"data":{"Achievement":{"productAchievementsRecordBySandbox":{"productId":"prod","achievements":[{"achievement":{"name":"WIN","unlockedDisplayName":"Won"}}]}}}}'
+    elseif req.variables.ProductId=='prod' then
+      body='{"data":{"PlayerProfile":{"playerProfile":{"productAchievements":{"data":{"playerAchievements":[{"playerAchievement":{"achievementName":"WIN","unlocked":true,"unlockDate":"2026-01-01T00:00:00Z"}}]}}}}}}'
+    end
+  elseif url:find('products/12345/',1,true) then body='{"client_id":"321"}'
+  elseif url:find('clients/321/users/gog-user/',1,true) then
+    body='{"items":[{"achievement_key":"GOG_WIN","name":"Won","date_unlocked":"2026-01-01T00:00:00Z"}]}'
+  end
+  return {status=body and 200 or 404,body=body or '{}'}
+end}
+local rows=require('json').decode(ScanLocal('{"account":"97","ids":["3000000010","3000000011"],"language":"english","force":true}'))
+assert(#rows==2 and rows[1].source=='epic' and rows[2].source=='gog')
+assert(rows[1].unlocks.WIN and rows[2].unlocks.GOG_WIN)
+local missing=require('json').decode(DiscoverAchievementSources('{"account":"98","appid":"3000000011","language":"english"}'))
+assert(missing.selected=='' and not storage.readJson(storage.accountPath('98','achievement-sources.json')))
+local found=require('json').decode(DiscoverAchievementSources('{"account":"97","appid":"3000000010","language":"english"}'))
+assert(found.selected=='epic' and found.sources[1].row.unlocks.WIN)
+shortcuts.parse=parse
+package.loaded.http=http
+""")
+print('Epic and GOG launcher shortcuts, achievement definitions and unlocks passed')
+
+print('Storage account isolation, path validation, atomic replacement and failure cleanup passed')
+
+lua.execute(b"""
+local storage=require('Storage')
+local cacheAccount='987654321'
+local otherAccount='987654322'
+local cachePath=storage.accountCachePath(cacheAccount,'frontend','achievements.json')
+
+assert(storage.updateFrontendCache(cacheAccount,'achievements',{
+  epic={value={row={source='epic'}}},
+  retro={value={row={source='retroachievements'}}}
+}))
+
+local entries=assert(storage.readFrontendCache(cacheAccount,'achievements'))
+assert(entries.epic.value.row.source=='epic')
+assert(entries.retro.value.row.source=='retroachievements')
+assert(next(storage.readFrontendCache(otherAccount,'achievements'))==nil)
+
+assert(storage.updateFrontendCache(otherAccount,'achievements',{
+  retro={value={row={source='retroachievements'}}}
+}))
+
+assert(storage.invalidateRetroFrontendCache(cacheAccount))
+entries=assert(storage.readFrontendCache(cacheAccount,'achievements'))
+assert(entries.epic~=nil and entries.retro==nil)
+assert(storage.readFrontendCache(otherAccount,'achievements').retro~=nil)
+
+assert(storage.updateFrontendCache(cacheAccount,'achievements',{
+  epic={remove=true}
+}))
+assert(next(storage.readFrontendCache(cacheAccount,'achievements'))==nil)
+
+assert(storage.writeJson(cachePath,{
+  version=1,
+  entries={
+    expired={at=os.time()-30*86400,value='expired'},
+    future={at=os.time()+86400,value='future'},
+    valid={at=os.time()-60,value='valid'}
+  }
+}))
+entries=assert(storage.readFrontendCache(cacheAccount,'achievements'))
+assert(entries.expired==nil and entries.future==nil)
+assert(entries.valid.value=='valid')
+
+assert(storage.writeFile(cachePath,'invalid JSON'))
+assert(next(storage.readFrontendCache(cacheAccount,'achievements'))==nil)
+assert(storage.updateFrontendCache(cacheAccount,'achievements',{
+  recovered={value=true}
+}))
+assert(storage.readFrontendCache(cacheAccount,'achievements').recovered.value==true)
+
+assert(not storage.updateFrontendCache(cacheAccount,'igdb',{}))
+assert(not storage.updateFrontendCache('global','achievements',{}))
+assert(not storage.updateFrontendCache('../invalid','metadata',{}))
+assert(not storage.updateFrontendCache(cacheAccount,'preferences',{}))
+assert(not storage.updateFrontendCache(cacheAccount,'achievements',{
+  ['']={value=true}
+}))
+assert(not storage.updateFrontendCache(cacheAccount,'achievements',{
+  invalid={}
+}))
+
+local batch={}
+for i=1,257 do batch['entry'..i]={value=i} end
+assert(not storage.updateFrontendCache(cacheAccount,'achievements',batch))
+assert(storage.readFrontendCache(cacheAccount,'achievements').recovered.value==true)
+
+batch={}
+for i=1,40 do batch['game'..i]={value=i} end
+assert(storage.updateFrontendCache(cacheAccount,'library',batch))
+local count=0
+for _ in pairs(storage.readFrontendCache(cacheAccount,'library')) do
+  count=count+1
+end
+assert(count==32)
+
+assert(storage.updateFrontendCache(cacheAccount,'metadata',{
+  oversized={value=string.rep('x',2*1024*1024)}
+}))
+assert(storage.readFrontendCache(cacheAccount,'metadata').oversized==nil)
+
+assert(storage.writeUserEntry(cacheAccount,'preferences','autoLink',true))
+assert(storage.updateFrontendCache('global','igdb',{
+  shared={value='shared'}
+}))
+assert(storage.clearFrontendCache(cacheAccount,'achievements'))
+assert(next(storage.readFrontendCache(cacheAccount,'achievements'))==nil)
+assert(storage.readFrontendCache(otherAccount,'achievements').retro~=nil)
+assert(storage.readUserDocument(cacheAccount,'preferences').autoLink==true)
+assert(storage.readFrontendCache('global','igdb').shared.value=='shared')
+assert(storage.clearFrontendCache('global','igdb'))
+assert(next(storage.readFrontendCache('global','igdb'))==nil)
+
+""")
+print('Frontend cache persistence, expiry, limits, recovery, invalidation and isolation passed')
+
+# Native Steam playtime must remain in localconfig.vdf.
+playtime_path = config / 'localconfig.vdf'
+original_playtime = playtime_path.read_bytes()
+
+def playtime_request(**fields):
+    return json.dumps({
+        'account': '42',
+        'appid': 3000000000,
+        **fields
+    }).encode()
+
+def native_playtime():
+    return parse(g.GetPlaytimeOverride(b'42', 3000000000))
+
+try:
+    assert native_playtime()['minutes'] == 100
+    assert native_playtime()['recent'] == 25
+
+    # Manual edits must update Steam's native file.
+    result = parse(g.SavePlaytimeOverride(playtime_request(
+        minutes=200, recent=50, last_played=1700000000)))
+    assert result['ok']
+    assert native_playtime() == {
+        'minutes': 200, 'recent': 50, 'last_played': 1700000000
+    }
+
+    # External imports must never reduce existing playtime.
+    assert parse(g.SavePlaytimeOverride(playtime_request(
+        minutes=150, last_played=1600000000, increaseOnly=True)))['ok']
+    assert native_playtime()['minutes'] == 200
+    assert native_playtime()['last_played'] == 1700000000
+
+    assert parse(g.SavePlaytimeOverride(playtime_request(
+        minutes=300, last_played=1700000100, increaseOnly=True)))['ok']
+    assert native_playtime()['minutes'] == 300
+    assert native_playtime()['recent'] == 50
+
+    # Explicit manual reductions must remain supported.
+    assert parse(g.SavePlaytimeOverride(playtime_request(
+        minutes=120, recent=10, last_played=1700000000)))['ok']
+    assert native_playtime()['minutes'] == 120
+
+    before_failure = playtime_path.read_bytes()
+
+    # Invalid input must not change Steam's file.
+    for fields in [
+        {'minutes': -1},
+        {'minutes': 1.5},
+        {'minutes': 2147483648},
+        {'account': '../42', 'minutes': 500},
+        {'appid': 123, 'minutes': 500}
+    ]:
+        assert parse(g.SavePlaytimeOverride(playtime_request(**fields))).get('error')
+        assert playtime_path.read_bytes() == before_failure
+
+    # Failed replacement must preserve the original native file.
+    lua.execute(b"""
+    local process=require('phalk_process')
+    local move=process.move
+    process.move=function() return false,'Simulated VDF replacement failure' end
+    local ok,result=pcall(SavePlaytimeOverride,'{"account":"42","appid":3000000000,"minutes":999}')
+    process.move=move
+    assert(ok and require('json').decode(result).error)
+    """)
+    assert playtime_path.read_bytes() == before_failure
+
+    # Reject writes based on outdated file contents.
+    lua.execute(b"""
+    local storage=require('Storage')
+    local fs=require('fs')
+    local path=fs.join(root,'userdata','42','config','localconfig.vdf')
+    assert(not storage.writeFile(path,'replacement','outdated contents'))
+    """)
+    assert playtime_path.read_bytes() == before_failure
+
+    # No persistent duplicate or abandoned temporary files.
+    assert not list(storage_root.rglob('playtime-overrides.json'))
+    assert not list(config.glob('*.write-*.tmp'))
+    assert not list(config.glob('*.phalk.bak'))
+finally:
+    playtime_path.write_bytes(original_playtime)
+
+print('Native playtime editing, import, validation and atomic failure protection passed')
+
+# Persistent local activity must isolate accounts and preserve other posts.
+def activity_request(account='42', appid='3000000000', **fields):
+    return json.dumps({
+        'account': account,
+        'category': 'activity-posts',
+        'key': appid,
+        **fields
+    }).encode()
+
+def activity_entries(account='42'):
+    result = parse(g.GetUserDocument(activity_request(account)))
+    assert result['ok']
+    return result['entries']
+
+post_a = {'id': 'post_a', 'time': 1700000000, 'text': 'First post'}
+post_b = {'id': 'post_b', 'time': 1700000001, 'text': 'Second post'}
+
+assert not activity_entries()
+assert parse(g.SetUserDocumentEntry(activity_request(action='add', post=post_a)))['ok']
+assert parse(g.SetUserDocumentEntry(activity_request(action='add', post=post_b)))['ok']
+assert activity_entries()['3000000000'] == [post_b, post_a]
+
+# Retrying the same operation must not duplicate a post.
+assert parse(g.SetUserDocumentEntry(activity_request(action='add', post=post_b)))['ok']
+assert activity_entries()['3000000000'] == [post_b, post_a]
+
+# Other games and accounts remain independent.
+assert parse(g.SetUserDocumentEntry(activity_request(appid='3000000001', action='add', post=post_a)))['ok']
+assert not activity_entries('43')
+assert parse(g.SetUserDocumentEntry(activity_request(account='43', action='add', post=post_b)))['ok']
+
+assert parse(g.SetUserDocumentEntry(activity_request(action='remove', postId='post_a')))['ok']
+assert activity_entries()['3000000000'] == [post_b]
+assert activity_entries()['3000000001'] == [post_a]
+assert activity_entries('43')['3000000000'] == [post_b]
+
+# Invalid operations must leave existing records unchanged.
+for request in [
+    activity_request(account='../42', action='add', post=post_a),
+    activity_request(appid='123', action='add', post=post_a),
+    activity_request(appid='4294967296', action='add', post=post_a),
+    activity_request(action='add', post={**post_a, 'text': ''}),
+    activity_request(action='add', post={**post_a, 'id': '../bad'}),
+    activity_request(action='replace', value=[]),
+    activity_request(action='remove', postId='../bad'),
+    activity_request(category='epic', action='add', post=post_a)
+]:
+    assert parse(g.SetUserDocumentEntry(request)).get('error')
+
+activity_path = storage_root / 'data' / 'accounts' / '42' / 'activity-posts.json'
+original_activity = activity_path.read_bytes()
+
+# Simulate a failed atomic replacement.
+lua.execute(b"""
+local process=require('phalk_process')
+local move=process.move
+process.move=function() return false,'Simulated activity write failure' end
+local ok,result=pcall(SetUserDocumentEntry,'{"account":"42","category":"activity-posts","key":"3000000000","action":"remove","postId":"post_b"}')
+process.move=move
+assert(ok and require('json').decode(result).error)
+""")
+assert activity_path.read_bytes() == original_activity
+assert activity_entries()['3000000000'] == [post_b]
+
+# A corrupt document must never be silently replaced.
+activity_path.write_bytes(b'{broken')
+assert parse(g.GetUserDocument(activity_request())).get('error')
+assert parse(g.SetUserDocumentEntry(activity_request(action='add', post=post_a))).get('error')
+assert activity_path.read_bytes() == b'{broken'
+activity_path.write_bytes(original_activity)
+
+# Reload storage without relying on in-memory state.
+lua.execute(b"package.loaded.Storage=nil")
+assert activity_entries()['3000000000'] == [post_b]
+
+# Removing the last post removes only its game entry.
+assert parse(g.SetUserDocumentEntry(activity_request(action='remove', postId='post_b')))['ok']
+assert '3000000000' not in activity_entries()
+assert activity_entries()['3000000001'] == [post_a]
+assert activity_entries('43')['3000000000'] == [post_b]
+assert not list(storage_root.rglob('*.write-*.tmp'))
+print('Persistent activity creation, deletion, isolation, validation and failure protection passed')
+
+# Manual achievement progress is independent of cached definitions.
+def manual_request(account='42', appid='3000000000', **fields):
+    return json.dumps({
+        'account': account,
+        'category': 'manual-achievements',
+        'key': appid,
+        **fields
+    }).encode()
+
+def manual_entries(account='42'):
+    result = parse(g.GetUserDocument(manual_request(account)))
+    assert result['ok']
+    return result['entries']
+
+manual_row = {
+    'source': 'steam-template',
+    'key': '123',
+    'steamApp': 123,
+    'manualOptIn': True,
+    'unlocks': {},
+    'achievements': [{'id': 'ACH_A', 'name': 'Cached definition'}]
+}
+
+def manual_save(row=manual_row, **fields):
+    return parse(g.SetUserDocumentEntry(manual_request(
+        action='set', value=row, **fields)))
+
+def manual_unlock(achievement, unlocked=True, **fields):
+    return parse(g.SetUserDocumentEntry(manual_request(
+        action='unlock', source='steam-template', sourceKey='123',
+        achievementId=achievement, unlocked=unlocked,
+        time=1700000000, **fields)))
+
+assert not manual_entries()
+assert manual_save()['ok']
+assert 'achievements' not in manual_entries()['3000000000']
+assert manual_unlock('ACH_A')['ok']
+assert manual_unlock('ACH_B')['ok']
+assert manual_entries()['3000000000']['unlocks'] == {
+    'ACH_A': 1700000000, 'ACH_B': 1700000000
+}
+
+# Stale snapshots must not overwrite individual unlocks.
+assert manual_save()['ok']
+assert len(manual_entries()['3000000000']['unlocks']) == 2
+
+# Disable and re-enable without losing progress.
+assert manual_save({**manual_row, 'manualOptIn': False})['ok']
+assert not manual_entries()['3000000000']['manualOptIn']
+assert manual_unlock('ACH_C').get('error')
+assert manual_save()['ok']
+assert len(manual_entries()['3000000000']['unlocks']) == 2
+
+assert manual_unlock('ACH_A', False)['ok']
+assert manual_entries()['3000000000']['unlocks'] == {
+    'ACH_B': 1700000000
+}
+
+# Official Steam games and separate accounts have independent entries.
+assert manual_save(appid='123')['ok']
+assert not manual_entries('43')
+assert manual_save(account='43')['ok']
+assert not manual_entries('43')['3000000000']['unlocks']
+
+# Reject invalid progress and mismatched sources.
+assert manual_save({**manual_row, 'source': 'invalid'}).get('error')
+assert manual_save(appid='0').get('error')
+assert manual_save(account='../42').get('error')
+assert parse(g.SetUserDocumentEntry(manual_request(
+    action='unlock', source='ra-template', sourceKey='123',
+    achievementId='ACH_C', unlocked=True, time=1700000000
+))).get('error')
+
+manual_path = storage_root / 'data' / 'accounts' / '42' / 'manual-achievements.json'
+original_manual = manual_path.read_bytes()
+
+lua.execute(b"""
+local process=require('phalk_process')
+local move=process.move
+process.move=function() return false,'Simulated achievement write failure' end
+local ok,result=pcall(SetUserDocumentEntry,'{"account":"42","category":"manual-achievements","key":"3000000000","action":"unlock","source":"steam-template","sourceKey":"123","achievementId":"ACH_C","unlocked":true,"time":1700000000}')
+process.move=move
+assert(ok and require('json').decode(result).error)
+""")
+assert manual_path.read_bytes() == original_manual
+
+manual_path.write_bytes(b'{broken')
+assert manual_save().get('error')
+assert manual_unlock('ACH_C').get('error')
+assert manual_path.read_bytes() == b'{broken'
+manual_path.write_bytes(original_manual)
+
+lua.execute(b"package.loaded.Storage=nil")
+assert manual_entries()['3000000000']['unlocks'] == {
+    'ACH_B': 1700000000
+}
+assert not list(storage_root.rglob('*.write-*.tmp'))
+print('Manual achievement persistence, independent unlocks, account isolation and failure protection passed')
+
+# Permanent preferences must remain independent of disposable caches.
+def preference_request(account='42', **fields):
+    return json.dumps({
+        'account': account,
+        'category': 'preferences',
+        **fields
+    }).encode()
+
+def preference_entries(account='42'):
+    result = parse(g.GetUserDocument(preference_request(account)))
+    assert result['ok']
+    return result['entries']
+
+def preference_save(key, value, account='42', action='set'):
+    return parse(g.SetUserDocumentEntry(preference_request(
+        account, key=key, value=value, action=action)))
+
+assert not preference_entries()
+assert preference_save('autoLink', False)['ok']
+assert preference_save('achievementToasts', True)['ok']
+assert preference_save('invisible.3000000000', True)['ok']
+assert preference_entries() == {
+    'autoLink': False,
+    'achievementToasts': True,
+    'invisible.3000000000': True
+}
+
+# Independent updates must preserve unrelated preferences.
+assert preference_save('achievementToasts', False)['ok']
+assert preference_save('invisible.3000000001', True)['ok']
+assert preference_save('invisible.3000000000', False)['ok']
+assert preference_entries() == {
+    'autoLink': False,
+    'achievementToasts': False,
+    'invisible.3000000000': False,
+    'invisible.3000000001': True
+}
+
+# Account isolation.
+assert not preference_entries('43')
+assert preference_save('autoLink', True, account='43')['ok']
+assert preference_entries('43') == {'autoLink': True}
+assert preference_entries()['autoLink'] is False
+
+# Reject invalid keys, values, accounts and operations.
+for key in (
+    'unknown', '../autoLink', 'invisible.123',
+    'invisible.4294967296', 'invisible.03000000000',
+    'invisible.-1', 'invisible.'
+):
+    assert preference_save(key, True).get('error')
+
+for value in ('false', 0, 1, {}, [], None):
+    assert preference_save('autoLink', value).get('error')
+
+assert preference_save('autoLink', True, account='../42').get('error')
+assert preference_save('autoLink', True, action='remove').get('error')
+
+preference_path = storage_root / 'data' / 'accounts' / '42' / 'preferences.json'
+original_preferences = preference_path.read_bytes()
+expected_preferences = preference_entries()
+
+# Failed writes must preserve the previous document.
+lua.execute(b"""
+local process=require('phalk_process')
+local move=process.move
+process.move=function() return false,'Simulated preference write failure' end
+local ok,result=pcall(SetUserDocumentEntry,'{"account":"42","category":"preferences","key":"autoLink","action":"set","value":true}')
+process.move=move
+assert(ok and require('json').decode(result).error)
+""")
+assert preference_path.read_bytes() == original_preferences
+assert preference_entries() == expected_preferences
+
+# Corrupted documents must never be silently overwritten.
+preference_path.write_bytes(b'{broken')
+assert parse(g.GetUserDocument(preference_request())).get('error')
+assert preference_save('autoLink', True).get('error')
+assert preference_path.read_bytes() == b'{broken'
+preference_path.write_bytes(original_preferences)
+
+# Reload storage and verify permanent preferences.
+lua.execute(b"package.loaded.Storage=nil")
+assert preference_entries() == expected_preferences
+assert preference_entries('43') == {'autoLink': True}
+assert not list(storage_root.rglob('*.write-*.tmp'))
+print('Permanent preferences, independent updates, account isolation, validation and failure protection passed')
 assert g.SaveSettings(b'{}') == b''
 assert parse(g.GetSettings())['playInBigPicture'] is True
 assert g.SaveSettings(b'{"playInBigPicture":false,"playOnDesktop":true}') == b''
@@ -69,6 +637,83 @@ assert parse(g.GetSettings())['playInBigPicture'] is False
 assert parse(g.GetSettings())['playOnDesktop'] is True
 assert g.SaveSettings(b'{"playInBigPicture":"false"}') == b'invalid option'
 print('Big Picture music settings default, persistence and validation passed')
+
+# Shared audio must survive until its last game reference is removed.
+music_dir = storage_root / 'media' / 'music'
+music_dir.mkdir(parents=True, exist_ok=True)
+track_a = music_dir / 'abcdefghijk.mp3'
+track_b = music_dir / 'lmnopqrstuv.mp3'
+track_a.write_bytes(b'test audio A')
+track_b.write_bytes(b'test audio B')
+
+lua.execute(b"""
+local storage=require('Storage')
+local audio=require('audio_reader')
+local music=storage.path('media','music')
+
+assert(audio.saveTrack(music,'100','abcdefghijk.mp3','Track A'))
+assert(audio.saveTrack(music,'200','abcdefghijk.mp3','Track A'))
+assert(audio.track(music,'100')==audio.track(music,'200'))
+
+assert(audio.removeTrack(music,'100').ok)
+assert(not audio.track(music,'100'))
+assert(audio.track(music,'200'))
+assert(audio.removeTrack(music,'200').ok)
+assert(not require('fs').is_file(require('fs').join(music,'abcdefghijk.mp3')))
+""")
+assert not track_a.exists()
+assert track_b.exists()
+
+track_a.write_bytes(b'test audio A')
+lua.execute(b"""
+local storage=require('Storage')
+local audio=require('audio_reader')
+local music=storage.path('media','music')
+
+assert(audio.saveTrack(music,'100','abcdefghijk.mp3','Track A'))
+assert(audio.saveTrack(music,'200','abcdefghijk.mp3','Track A'))
+assert(audio.saveTrack(music,'100','lmnopqrstuv.mp3','Track B'))
+assert(audio.track(music,'100')~=audio.track(music,'200'))
+assert(audio.removeTrack(music,'200').ok)
+assert(audio.track(music,'100'))
+""")
+assert not track_a.exists()
+assert track_b.exists()
+
+# A failed index replacement must preserve the previous association.
+track_a.write_bytes(b'test audio A')
+lua.execute(b"""
+local storage=require('Storage')
+local audio=require('audio_reader')
+local process=require('phalk_process')
+local music=storage.path('media','music')
+local previous=audio.track(music,'100')
+local move=process.move
+process.move=function() return false,'Simulated failure' end
+local ok,saved=pcall(audio.saveTrack,music,'100','abcdefghijk.mp3','Track A')
+process.move=move
+assert(ok and not saved)
+assert(audio.track(music,'100')==previous)
+assert(audio.cleanOrphans(music))
+""")
+assert not track_a.exists()
+assert track_b.exists()
+
+# Corrupt indexes must never trigger audio deletion or replacement.
+index_path = storage_root / 'data' / 'music-tracks.json'
+index_path.write_text('{broken')
+lua.execute(b"""
+local storage=require('Storage')
+local audio=require('audio_reader')
+local music=storage.path('media','music')
+assert(not audio.cleanOrphans(music))
+assert(not audio.removeTrack(music,'100').ok)
+assert(not audio.saveTrack(music,'200','lmnopqrstuv.mp3','Track B'))
+""")
+assert track_b.exists()
+assert index_path.read_text() == '{broken'
+index_path.unlink()
+print('Shared music storage, reference removal, replacement, orphan cleanup and corruption protection passed')
 links = parse(g.GetSteamLinks())['links']
 assert not links, 'External mappings and metadata must be ignored'
 updated = parse(g.SetSteamLink(json.dumps({'appid': 3000000002, 'overrides': {'name': 'Edited'}}).encode()))
@@ -84,7 +729,7 @@ assert auto['links']['3000000002']['overrides']['name'] == 'Edited'
 assert auto['links']['3000000002']['steam_appid'] == 123
 auto = parse(g.SetAutomaticSteamLink(json.dumps({'appid': 3000000002, 'steam_appid': 999, 'name': 'Other'}).encode()))
 assert auto['links']['3000000002']['steam_appid'] == 123
-links_file = root / 'millennium' / 'config' / 'PhalkLibrary' / 'links.json'
+links_file = storage_root / 'data' / 'links.json'
 links_file.write_text('{broken')
 assert parse(g.SetSteamLink(json.dumps({'appid': 3000000002, 'overrides': {'name': 'Unsafe overwrite'}}).encode())).get('error')
 assert links_file.read_text() == '{broken'
@@ -143,7 +788,7 @@ assert len(row['achievements']) == 3 and row['unlocks']['one'] == 123 and row['u
 print('TENOKE missing, partial and extra progress passed')
 
 # Exercise IGDB authentication, query escaping and mapping without network access.
-(root / 'millennium' / 'config' / 'PhalkLibrary' / '.env').write_text('twitch_client_id=test-id\ntwitch_client_secret=test-secret\n')
+(canonical / 'igdb-credentials.txt').write_text('twitch_client_id=test-id\ntwitch_client_secret=test-secret\n')
 lua.execute(b'''package.loaded.http={request=function(url,opts)
   if url:find('id.twitch.tv',1,true) then return {status=200,body='{"access_token":"test-token","expires_in":3600}'} end
   assert(opts.headers['Client-ID']=='test-id' and opts.headers.Authorization=='Bearer test-token')
@@ -170,7 +815,7 @@ assert events[1]['url'] == ''
 assert parse(g.GetIgdbEvents(-1)).get('error')
 print('IGDB events, optional links and ID validation passed')
 
-# Aggregate ratings and award entries are kept distinct from individual reviews.
+# Only confirmed award winners with dated ceremonies are displayed.
 lua.execute(b"""package.loaded.http.request=function(url,opts)
   if url:find('/v4/games',1,true) then return {status=200,body='[{\"id\":99,\"rating\":85.4,\"rating_count\":12,\"url\":\"https://www.igdb.com/games/example\"}]'} end
   assert(url:find('/v4/award_entries',1,true));assert(opts.data:find('game = 99',1,true))
@@ -178,13 +823,14 @@ lua.execute(b"""package.loaded.http.request=function(url,opts)
 end""")
 highlights = parse(g.GetIgdbHighlights(99))['items']
 assert len(highlights) == 1 and highlights[0]['id'] == 'highlights'
-assert highlights[0]['name'] == 'IGDB ratings and awards'
-assert '85.4/100' in highlights[0]['description'] and '12 ratings' in highlights[0]['description']
-assert 'Winner: Best Game' in highlights[0]['description'] and 'Nominee: Music' in highlights[0]['description']
+assert highlights[0]['name'] == 'Awards'
+assert highlights[0]['description'] == 'Best Game (Awards)'
+assert highlights[0]['time'] == 1609459200
+assert highlights[0]['url'] == 'https://www.igdb.com/games/example'
 assert parse(g.GetIgdbHighlights(-1)).get('error')
-print('IGDB aggregate rating and awards mapping passed')
+print('IGDB award winners, ceremony dates, descriptions and links passed')
 
-# Either type can be absent without suppressing the available information.
+# Nominations and aggregate ratings alone must not create award entries.
 lua.execute(b"""package.loaded.http.request=function(url,opts)
  if url:find('/v4/games',1,true) then
    if opts.data:find('101',1,true) then return {status=200,body='[{\"id\":101}]'} end
@@ -193,10 +839,9 @@ lua.execute(b"""package.loaded.http.request=function(url,opts)
  if opts.data:find('101',1,true) then return {status=200,body='[{\"id\":9,\"winner\":false,\"created_at\":1600000000,\"award_category\":{\"name\":\"Music\"}}]'} end
  return {status=200,body='[]'}
 end""")
-only_awards = parse(g.GetIgdbHighlights(101))['items'][0]
-assert only_awards['time'] == 1600000000 and 'Nominee: Music' in only_awards['description']
-only_rating = parse(g.GetIgdbHighlights(102))['items'][0]
-assert '70.0/100' in only_rating['description'] and 'Awards and nominations' not in only_rating['description']
+assert not parse(g.GetIgdbHighlights(101))['items']
+assert not parse(g.GetIgdbHighlights(102))['items']
+print('IGDB nominations and rating-only entries correctly excluded')
 
 # Repeated calls from other windows must be served by the backend cache.
 lua.execute(b"package.loaded.http.request=function() error('Cache miss caused an unexpected network request') end")
@@ -214,14 +859,14 @@ assert parse(g.GetIgdbHighlights(100)).get('error')
 assert g.cache_test_games == 1 and g.cache_test_awards == 1
 print('Shared IGDB request cache and failure cooldown passed')
 
-# Missing plugin credentials must not fall back to Steam Cartridges.
-plugin_env = root / 'millennium' / 'config' / 'PhalkLibrary' / '.env'
+# Missing credentials must not fall back to unrelated plugins.
+plugin_env = canonical / 'igdb-credentials.txt'
 plugin_env.unlink()
-(cartridges / '.env').write_text('twitch_client_id=other-id\ntwitch_client_secret=other-secret\n')
+(other_plugin / '.env').write_text('twitch_client_id=other-id\ntwitch_client_secret=other-secret\n')
 lua.execute(b"package.loaded.igdb=nil; package.loaded.http.request=function() error('Unexpected network request') end")
 missing = parse(g.SearchIgdbGames(b'Another game'))
-assert 'PhalkLibrary/.env' in missing.get('error','')
-print('Missing own credentials do not use Steam Cartridges passed')
+assert 'PhalkLibrary/config/igdb-credentials.txt' in missing.get('error','')
+print('Independent plugin credentials and storage isolation passed')
 plugin_env.write_text('twitch_client_id=test-id\ntwitch_client_secret=test-secret\n')
 
 # RetroAchievements is the last source, with per-account opt-in and cached requests.
@@ -237,9 +882,10 @@ package.loaded.shortcuts={parse=function() return {
 package.loaded.local_achievements={find=function(game)
   if game.appid==3000000001 then return {appid='3000000001',source='phalk-local',achievements={{id='WIN',name='Win'}},unlocks={}} end
 end}
-package.loaded.GOGAchievements={find=function(game)
+FindGOGAchievements=function(game,account)
   if game.appid==3000000005 then return {appid='3000000005',source='gog',achievements={{id='WIN',name='Win'}},unlocks={}} end
-end}
+end
+FindEpicAchievements=function() return nil end
 package.loaded.http.get=function(url,opts)
   ra_calls=ra_calls+1
   assert(url:find('https://retroachievements.org/API/',1,true)==1)

@@ -17,11 +17,13 @@ end
 return {
   on_load = function()
     pcall(function()
-      local config = require('phalk_config')
+      local storage = require('Storage')
       local process = require('phalk_process')
-      for _, name in ipairs({'EpicGames', 'GOG'}) do
-        pcall(process.cleanStoreLogs, config.path(name))
-      end
+      process.cleanStoreLogs({
+        storage.path('logs', 'epic'),
+        storage.path('logs', 'gog'),
+        storage.path('logs', 'music')
+      })
     end)
     millennium.ready()
   end,

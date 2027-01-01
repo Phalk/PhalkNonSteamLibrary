@@ -29,7 +29,7 @@ async function run(desktop=false){
     if(m==='ReadPlaytimes'){assert.equal(args.account,'42');reads++;return fail?'null':JSON.stringify({'-917467925':[502,256]});}
     return {};
   }}};
-  vm.runInNewContext(code,ctx);
+  await require('./frontend-test-helper.cjs').runFrontend(code,ctx);
   const tick=()=>timers.filter(t=>t.f.name==='refreshPlaytime').at(-1);
   assert(timers.some(t=>t.f.name==='syncControllers'&&t.ms===0),'Controller compatibility starts immediately');
   assert.equal(tick().ms,0,'Disk read starts at plugin startup');

@@ -26,7 +26,7 @@ class AppStore {
   const originals=Object.fromEntries(['BIsModOrShortcut','GetGameID','GetPreservedState'].map(key=>[key,Object.getOwnPropertyDescriptor(Overview.prototype,key)]));
   const originalIcon=Object.getOwnPropertyDescriptor(AppStore.prototype,'GetIconURLForApp');
   const timers=[],window={PLUGIN_LIST:{},appStore:store};
-  vm.runInNewContext(code,{window,document:{},console,localStorage:{getItem:()=>null,setItem(){}},setTimeout:fn=>timers.push(fn),clearTimeout(){},Millennium:{callServerMethod:async()=>({links:{}})}});
+  await require('./frontend-test-helper.cjs').runFrontend(code,{window,document:{},console,localStorage:{getItem:()=>null,setItem(){}},setTimeout:fn=>timers.push(fn),clearTimeout(){},Millennium:{callServerMethod:async()=>({links:{}})}});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(first.BIsModOrShortcut(),false);assert.equal(second.BIsModOrShortcut(),false);
   assert.equal(first.GetGameID(),first.m_gameid);assert.equal(second.GetGameID(),second.m_gameid);

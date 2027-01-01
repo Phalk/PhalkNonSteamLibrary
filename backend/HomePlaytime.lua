@@ -127,17 +127,8 @@ function SavePlaytimeOverride(payload)
     if not updated then return '{"error":"Could not find Steam local playtime data."}' end
   end
   if updated==data then return '{"ok":true}' end
-  local temp=path..'.phalk.tmp'
-  local written,err=utils.write_file(temp,updated)
-  if not written or utils.read_file(temp)~=updated then os.remove(temp);return json.encode({error='Could not write localconfig.vdf: '..tostring(err)}) end
-  local backup=path..'.phalk.bak'
-  if fs.is_file(backup) then os.remove(temp);return '{"error":"A previous playtime backup exists. Keep it safe and remove it before retrying."}' end
-  if utils.read_file(path)~=data then os.remove(temp);return '{"error":"Steam updated localconfig.vdf. Please save again."}' end
-  local moved,why=os.rename(path,backup)
-  if not moved then os.remove(temp);return json.encode({error='Could not prepare localconfig.vdf for update: '..tostring(why)}) end
-  moved,why=os.rename(temp,path)
-  if not moved then os.rename(backup,path);os.remove(temp);return json.encode({error='Could not replace localconfig.vdf: '..tostring(why)}) end
-  os.remove(backup)
+  local saved,why=require('Storage').writeFile(path,updated,data)
+  if not saved then return json.encode({error='Could not update Steam playtime: '..tostring(why)}) end
   return json.encode({ok=true,minutes=tonumber(values.Playtime) or currentMinutes,last_played=tonumber(values.LastPlayed) or currentLast})
 end
 
@@ -171,7 +162,6 @@ end
 -- BEGIN FRONTEND
 local frontend = [==========[
   const playOriginal=new Map(),playPatches=new Map(),externalPlaytimeDetails=new Map(); let playTimes={},playOverrides={},playAccount,playTimer,playMap,playMapUndo,playDiskAt=0,playDiskReady=false;
-  function loadPlaytimeOverrides(user){try{const value=JSON.parse(localStorage.getItem('PhalkNonSteamLibrary.playtime.'+user)||'{}');return value&&typeof value==='object'&&!Array.isArray(value)?value:{};}catch{return {};}}
   // The library header reads AppDetails, independently of the overview used by home cards.
   const playDetails=new Map();
   function playtimeDetailsValue(id,details){
@@ -285,12 +275,10 @@ local frontend = [==========[
   function publishPlaytimeOverride(account,appid,minutes,recent,lastPlayed){
     const id=Number(appid)>>>0,signed=id|0;
     if(stopped||id<0x80000000||![minutes,recent,lastPlayed].every(Number.isInteger))return false;
-    if(!playAccount){playAccount=String(account);playOverrides=loadPlaytimeOverrides(playAccount);}
+    if(!playAccount)playAccount=String(account);
     if(String(account)!==String(playAccount))return false;
     externalPlaytimeDetails.delete(signed);
-    const updated={...playOverrides,[signed]:{minutes,recent,lastPlayed}};
-    localStorage.setItem('PhalkNonSteamLibrary.playtime.'+playAccount,JSON.stringify(updated));
-    playOverrides=updated;
+    playOverrides={...playOverrides,[signed]:{minutes,recent,lastPlayed}};
     syncPlaytimes(window.appStore?.m_mapApps,playTimes);
     return true;
   }
@@ -339,7 +327,6 @@ local frontend = [==========[
       }else if(!override){
         externalPlaytimeDetails.set(signed,{minutes:total,lastPlayed:latest});
       }
-      cacheWrite('HomePlaytime.'+user,updated);
       syncPlaytimes(apps,updated);
       log('External playtime',result.source,id,total,'minutes',latest?'last played '+latest:undefined);
     }catch(error){console.warn('[PhalkLocalAchievements] external playtime import',error);}
@@ -370,12 +357,8 @@ local frontend = [==========[
     try{
       const store=window.appStore,apps=store?.m_mapApps,user=String(store?.m_cm?.steamid?.GetAccountID?.()||window.friendStore?.currentUserSteamID?.GetAccountID?.()||'');
       if(!user)return;
-      const key='HomePlaytime.'+user;
       if(playAccount!==user){
         playOverrides={};externalPlaytimeDetails.clear();syncPlaytimes(apps,{});playAccount=user;playDiskAt=0;playDiskReady=false;
-        playOverrides=loadPlaytimeOverrides(user);
-        const saved=cacheRead(key);
-        syncPlaytimes(apps,saved&&typeof saved==='object'&&!Array.isArray(saved)?saved:{});
       }
       watchPlaytimeMap(apps);
       classifyLibraryShortcuts(apps);
@@ -385,13 +368,8 @@ local frontend = [==========[
         if(!data||typeof data!=='object'||Array.isArray(data)){delay=1000;return;}
         const currentApps=window.appStore?.m_mapApps;watchPlaytimeMap(currentApps);
         syncPlaytimes(currentApps,data);playDiskAt=Date.now();
-        for(const [id,value] of Object.entries(playOverrides)){
-          rpc('SavePlaytimeOverride',{payload:JSON.stringify({account:String(user),appid:Number(id)>>>0,
-            minutes:value.minutes,recent:value.recent,last_played:value.lastPlayed})})
-            .catch(error=>console.warn('[PhalkLocalAchievements] playtime override sync',error));
-        }
-        if(!playDiskReady)log('Playtime loaded from localconfig.vdf:',Object.keys(data).length,'shortcuts');
-        playDiskReady=true;cacheWrite(key,data);
+        if(!playDiskReady)log('Native Steam playtime loaded:',Object.keys(data).length,'shortcuts');
+        playDiskReady=true;
       }else syncPlaytimes(apps,playTimes);
       // During startup, disk data can arrive before Steam publishes the app map.
       if(window.appStore?.m_mapApps?.size&&window.appStore.m_bIsInitialized!==false&&

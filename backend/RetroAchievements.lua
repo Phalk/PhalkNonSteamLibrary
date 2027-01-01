@@ -3,7 +3,10 @@ local fs = require('fs')
 local json = require('json')
 
 local config=require('phalk_config')
-local dir=config.dir
+local storage=require('Storage')
+local function catalogPath(console)
+  return storage.path('cache','retroachievements',tostring(console)..'.json')
+end
 local catalogs, sessions = {}, {}
 local function read(path)
   if not fs.is_file(path) then return nil end
@@ -28,6 +31,10 @@ function SaveRetroAchievementsSettings(payload)
     return '{"error":"Enter your RetroAchievements username and Web API key."}'
   end
   local value=req.clear and {} or {username=user,key=key}
+  local invalidated=storage.invalidateRetroFrontendCache(req.account)
+  if not invalidated then
+    return '{"error":"Could not invalidate the previous RetroAchievements cache."}'
+  end
   if not saveSettings(req.account,value) then return '{"error":"Could not save RetroAchievements settings."}' end
   sessions[req.account]=nil
   if ClearRetroScanCache then ClearRetroScanCache(req.account) end
@@ -72,13 +79,13 @@ local function uniqueMatch(items,name,console)
 end
 local function catalog(state,console)
   local now=os.time();local old=catalogs[console]
-  if not old then old=read(config.path('ra-catalog-'..console..'.json'));catalogs[console]=old end
+  if not old then old=read(catalogPath(console));catalogs[console]=old end
   if old and type(old.items)=='table' and now-(tonumber(old.at) or 0)<86400 then return old.items end
   local data=api(state,'GetGameList','i='..console..'&f=1')
   if not data then return old and old.items end
   local items={};for _,v in ipairs(data) do if v.ID and v.Title then items[#items+1]={ID=v.ID,Title=v.Title,ConsoleID=v.ConsoleID or console} end end
   old={at=now,items=items};catalogs[console]=old
-  if fs.is_directory(dir) then pcall(utils.write_file,fs.join(dir,'ra-catalog-'..console..'.json'),json.encode(old)) end
+  storage.writeJson(catalogPath(console),old)
   return items
 end
 local function played(state)
@@ -147,7 +154,7 @@ local function titleMatch(state,name)
   local result,remaining
   local fetched=0
   for _,id in ipairs(platforms.ids) do
-    local cached=catalogs[id] or read(config.path('ra-catalog-'..id..'.json'))
+    local cached=catalogs[id] or read(catalogPath(id))
     if cached then catalogs[id]=cached end
     local fresh=cached and type(cached.items)=='table' and now-(tonumber(cached.at) or 0)<86400
     if not fresh and fetched<2 then
@@ -250,19 +257,24 @@ end
 -- BEGIN FRONTEND
 local frontend = [==========[
   let retroSettingsGeneration=0;
-  function clearRetroRows(){
-    retroSettingsGeneration++;
-    const prefix=rowPrefix+account+'.';
-    try{
-      for(let i=localStorage.length-1;i>=0;i--){
-        const key=localStorage.key(i);
-        if(key?.startsWith(prefix)&&cacheRead(key)?.row?.source==='retroachievements')localStorage.removeItem(key);
+  async function clearRetroRows(){
+    const user=currentSteamAccount();
+    if(!user||String(account)!==user)return;
+    const generation=++retroSettingsGeneration;
+    const state=await loadFrontendCache('achievements');
+    if(stopped||currentSteamAccount()!==user||
+        generation!==retroSettingsGeneration)return;
+    if(state&&frontendCacheActive(state)){
+      for(const [key,entry] of state.entries){
+        if(entry.value?.row?.source==='retroachievements')
+          removeFrontendCache('achievements',key);
       }
-    }catch{}
+    }
     for(const [id,row] of rows)if(row.source==='ra-template'||row.source==='retroachievements'){
       unpublishManualRow(id,true,true);
       runningSessions.delete(id);
-      if(row.source==='retroachievements')try{localStorage.removeItem(rowKey(account,id));}catch{}
+      if(row.source==='retroachievements')
+        removeFrontendCache('achievements',rowKey(account,id));
       restoredRows.add(id);
     }
     scanDue.clear();publishLibraryData();scan(true);
@@ -274,7 +286,17 @@ local frontend = [==========[
     React.useEffect(()=>{let active=true;if(user)rpc('GetRetroAchievementsSettings',{account:user}).then(data=>{if(active){setUsername(data?.username||'');setConfigured(data?.configured===true);setKey('');}}).catch(()=>{if(active)setStatus('Could not load RetroAchievements settings.');});return()=>{active=false;};},[user]);
     async function save(clear=false){
       setSaving(true);setStatus('');
-      try{const data=await rpc('SaveRetroAchievementsSettings',{payload:JSON.stringify({account:user,username,apiKey:key,clear})});if(!data||data.error)throw Error(data?.error||'Could not save settings.');setUsername(data.username||'');setConfigured(data.configured===true);setKey('');setStatus(clear?'RetroAchievements disabled.':'RetroAchievements settings saved.');clearRetroRows();}catch(e){setStatus(e.message||'Could not save settings.');}finally{setSaving(false);}
+      try{
+        const data=await rpc('SaveRetroAchievementsSettings',{payload:JSON.stringify({account:user,username,apiKey:key,clear})});
+        if(!data||data.error)throw Error(data?.error||'Could not save settings.');
+        if(stopped||currentSteamAccount()!==user)return;
+        setUsername(data.username||'');
+        setConfigured(data.configured===true);
+        setKey('');
+        setStatus(clear?'RetroAchievements disabled.':'RetroAchievements settings saved.');
+        await clearRetroRows();
+      }catch(e){setStatus(e.message||'Could not save settings.');}
+      finally{setSaving(false);}
     }
     const ui=useSettingsUI();
     return ui.section('RetroAchievements',

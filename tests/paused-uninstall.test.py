@@ -51,8 +51,12 @@ for name in ['GOGLibrary', 'EpicGamesLibrary']:
         registry = 'registry'
         legendaryConfig = 'legendary'
 
+        package.preload.Storage=function()
+            return {path=function(...) return fs.join(root,select(3,...) or "") end,
+                    ensureDirectory=function() return true end}
+        end
         function spawnStage(job,stage,exe,args,tag)
-            return shared.spawnStage(root,job,stage,exe,args,tag)
+            return shared.spawnStage(root,job,stage,exe,args,tag,store.name:lower())
         end
 
         function createJob(exe,args,target)

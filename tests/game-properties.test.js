@@ -42,9 +42,9 @@ const vm = require('node:vm');
       return {};
     }}
   };
-  vm.runInNewContext(fs.readFileSync('.millennium/Dist/index.js','utf8'),context);
+  await require('./frontend-test-helper.cjs').runFrontend(fs.readFileSync('.millennium/Dist/index.js','utf8'),context);
   await new Promise(resolve=>setImmediate(resolve));
-  window.BigPictureGameMusic={redownload:async id=>music.push(id),replaceMusic:async (id,query)=>music.push([id,query])};
+  window.PhalkGameMusic={replaceMusic:async (id,query)=>music.push([id,query])};
   timers.get('watchGameProperties')();
   timers.get('watchGameProperties')();
   assert.equal(tabs.filter(tab=>tab.title==='Phalk Non-Steam Library').length,1,'Phalk Non-Steam Library adds one properties page');
@@ -74,9 +74,10 @@ const vm = require('node:vm');
     assert.equal(progress.props.value,percent);
     assert.equal(progress.props['aria-label'],label);
   }
-  await button(tree,'Redownload music').props.onClick();
-  await button(tree,'Replace music').props.onClick();
-  assert.deepEqual(music,[String(id),[String(id),'']]);
+  const downloadButton=button(tree,'Download / Replace Music');
+  assert.ok(downloadButton,'Unified music download button is available');
+  await downloadButton.props.onClick();
+  assert.deepEqual(music,[[String(id),'']]);
   await button(tree,'Save link').props.onClick();
   const saved=calls.find(call=>call.method==='SetSteamLink');
   assert.equal(JSON.parse(saved.args.payload).appid,id);

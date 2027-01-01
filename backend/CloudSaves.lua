@@ -163,14 +163,14 @@ function M.action(store, requestValue)
     return {error='Could not prepare the ' .. store.name .. ' ' .. task .. '.'}
   end
   local command = opening and 'open-saves' or 'sync-' .. direction
-  local log = fs.join(store.root, (opening and 'cloud-open-' or 'cloud-sync-') .. name .. '.log')
+  local log = process.capture(store.name:lower(),command)
   local handle, spawnError = process.spawn(powershell,
     {'-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',store.scriptPath,command,name}, log)
   if not handle then
     local message = opening and 'Could not open the ' .. store.name .. ' save folder.' or 'Could not start ' .. store.name .. ' cloud sync.'
     return {error=spawnError or message}
   end
-  if opening then return {ok=true} end
+  if opening then process.detach(handle); return {ok=true} end
   jobs[name] = {handle=handle, started_at=os.time()*1000, direction=direction}
   return {ok=true, state='syncing', message=cloudMessage(direction, store.name), at=jobs[name].started_at}
 end

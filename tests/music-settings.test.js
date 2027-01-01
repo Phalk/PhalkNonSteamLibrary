@@ -46,7 +46,7 @@ const children = node => node && typeof node === 'object' ? [node, ...node.child
   };
   const ctx = {window, document:{}, console, localStorage:{getItem:()=>null,setItem(){}},
     setTimeout:()=>1,clearTimeout(){},setInterval:()=>1,clearInterval(){},performance:{now:()=>0}};
-  vm.runInNewContext(source, ctx);
+  await require('./frontend-test-helper.cjs').runFrontend(source, ctx);
   assert.equal(typeof registeredMusic, 'function', 'Music settings must exist when the sidebar panel is registered');
   stateful = true;
   const render = () => { cursor = 0; return registeredMusic(); };

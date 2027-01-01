@@ -20,6 +20,7 @@ with tempfile.TemporaryDirectory(prefix='phalk-log-test-') as directory:
         parents=True, exist_ok=True)
 
     lua.execute("""
+        package.path=package.path..';./backend/?.lua'
         package.preload['fs'] = function()
             return {
                 join=function(...) return table.concat({...},'/') end,
@@ -38,67 +39,35 @@ with tempfile.TemporaryDirectory(prefix='phalk-log-test-') as directory:
     lua.execute(source[start:end])
     lua.execute("""
         config=require('phalk_config')
-        config.dir=testRoot
+        storage=require('Storage')
+        storage.initialize()
     """)
 
     log = lua.eval('config.log')
+    root = root / 'millennium' / 'config' / 'PhalkLibrary' / 'logs'
     current = root / 'diagnostic.log'
-    previous = root / 'diagnostic.log.1'
-    oldest = root / 'diagnostic.log.2'
-    limit = 5 * 1024 * 1024
-
-    sentinel = root / 'job-active.log'
-    sentinel.write_bytes(b'active download')
-
-    log('first message')
-    log('second message')
-    assert 'first message' in current.read_text()
-    assert 'second message' in current.read_text()
-    assert not previous.exists()
-
-    print('PASS: Normal diagnostic logging')
-
-    for marker in [b'A', b'B', b'C']:
-        current.write_bytes(marker * limit)
-        log('rotation ' + marker.decode())
-        assert previous.read_bytes() == marker * limit
-        assert current.stat().st_size < limit
-        assert 'rotation ' + marker.decode() in current.read_text()
-
-    assert previous.read_bytes() == b'C' * limit
-    assert oldest.read_bytes() == b'B' * limit
-    assert not (root / 'diagnostic.log.3').exists()
-
-    print('PASS: Three consecutive rotations')
-    print('PASS: Only two historical copies retained')
-
-    assert sum(p.stat().st_size for p in
-               [current, previous, oldest]) <= 3 * limit
-
-    print('PASS: Diagnostic storage limit')
-
-    assert sentinel.read_bytes() == b'active download'
-
-    print('PASS: Active download log preserved')
-
-    lua.execute("""
-        realRename=os.rename
-        os.rename=function() return nil,'Simulated failure' end
-    """)
-
-    current.write_bytes(b'D' * limit)
-
-    try:
-        log('blocked rotation')
-        assert current.stat().st_size == limit
-    finally:
-        lua.execute("os.rename=realRename")
-
-    log('recovered rotation')
-    assert 'recovered rotation' in current.read_text()
-
-    print('PASS: Rotation failure does not interrupt plugin')
-    print('PASS: Logging recovers after failure')
-
-print('PASS: Lua compilation')
-print('PASS: All diagnostic log tests')
+    lua.globals().readFile = lambda p: Path(p).read_bytes()
+    lua.globals().writeFile = lambda p, data: Path(p).write_bytes(data.encode())
+    lua.globals().moveFile = lambda p, target, durable: bool(Path(p).replace(target))
+    lua.execute('''
+        local utils=require('utils')
+        utils.read_file=readFile
+        utils.write_file=writeFile
+        package.loaded.phalk_process={move=moveFile}
+        for _, name in ipairs({'epic','gog','music'}) do
+          assert(storage.appendLog(name,'entry'))
+        end
+        assert(not storage.appendLog('../bad','entry'))
+    ''')
+    log('first')
+    assert b'first' in current.read_bytes()
+    log('x' * (1024*1024))
+    assert current.stat().st_size == 1024*1024
+    log('latest')
+    assert current.read_bytes().endswith(b'latest\n')
+    assert sorted(p.name for p in root.iterdir()) == ['diagnostic.log','epic.log','gog.log','music.log']
+    lua.execute("package.loaded.phalk_process.move=function() return false end")
+    log('failed')
+    assert current.read_bytes().endswith(b'latest\n')
+    assert not list(root.glob('*.tmp'))
+    print('PASS: bounded component logs and failed replacement')

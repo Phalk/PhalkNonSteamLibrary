@@ -3,13 +3,18 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 for(const module of ['GOGLibrary','EpicGamesLibrary']){
  const source=fs.readFileSync('backend/PhalkLibrary.lua','utf8');
- const start=source.indexOf('  function overviewFor(');
+ const start=source.indexOf('  const cachedNames=new Map();');
  const end=source.indexOf('  async function stopAfterSteam',start);
  const map=new Map([['0',[{appid:123,overall_percent_complete:25}]]]);
  const data={display_status:9,status_percentage:0,installed:false};
- const overview={appid:3000000000,local_per_client_data:data};
+ const overview={appid:3000000000,local_per_client_data:data,per_client_data:[data]};
  const events=[];
- const context={window:{downloadsStore:{m_DownloadItems:map},collectionStore:{OnAppOverviewChange:(apps,removed)=>{assert.deepEqual(Array.from(removed),[]);events.push(apps);}},appStore:{GetAppOverviewByAppID:()=>overview}},stopped:false,api:null,patchUndo:[],appIds:new Map([['game',3000000000]]),lastJob:{app_name:'game',state:'running',stage:'game',progress:42},syncOverview:()=>{data.display_status=7;data.status_percentage=42;}};
+ const context={window:{downloadsStore:{m_DownloadItems:map},collectionStore:{OnAppOverviewChange:(apps,removed)=>{assert.deepEqual(Array.from(removed),[]);if(context.lastJob.state==='running'){
+   const item=map.get('0').find(entry=>entry.appid===overview.appid);
+   assert.equal(item?.overall_percent_complete,data.status_percentage);
+  }
+  events.push(apps);}},appStore:{GetAppOverviewByAppID:()=>overview}},stopped:false,api:null,patchUndo:[],appIds:new Map([['game',3000000000]]),lastJob:{app_name:'game',state:'running',stage:'game',progress:42},syncOverview:()=>{data.display_status=7;data.status_percentage=42;}};
+ context.libraryCache=undefined;
  context.source=module==='GOGLibrary'?'gog':'epic';
  delete context.syncOverview;
  context.overviewStatus=new WeakMap();
@@ -17,7 +22,17 @@ for(const module of ['GOGLibrary','EpicGamesLibrary']){
  context.byId=id=>Number(id)>>>0===3000000000?{app_name:'game',installed:false}:undefined;
  assert.ok(start>=0&&end>start,'Shared download functions not found');
  vm.createContext(context);vm.runInContext(source.slice(start,end),context);
+ const apps=new Map([[overview.appid|0,overview]]);
+ context.window.appStore.m_mapApps=apps;
+ context.window.appStore.GetAppOverviewByAppID=id=>apps.get(id|0);
+ context.playOriginal=new Map();
+ context.metadataOriginal=new Map();
+ context.controllerSaved=new WeakMap();
+ vm.runInContext(source.slice(source.indexOf('  function publishOverview('),source.indexOf('  function publishController(')),context);
+ context.window.PhalkNonSteamLibrary={publishOverview:context.publishOverview};
  context.refreshSteam();assert.equal(events.length,1);
+ assert.notEqual(apps.get(overview.appid|0),overview);
+ assert.equal(events[0][0],apps.get(overview.appid|0));
  assert.equal(data.display_status,7);
  assert.equal(data.status_percentage,42);
  for(const progress of [43,51,67,89,99]){
@@ -91,14 +106,15 @@ for(const module of ['GOGLibrary','EpicGamesLibrary']){
  const contexts=[];
  for(const [index,module] of ['GOGLibrary','EpicGamesLibrary'].entries()){
   const source=fs.readFileSync('backend/PhalkLibrary.lua','utf8');
-  const start=source.indexOf('  function refreshSteam(){'),end=source.indexOf('  async function stopAfterSteam',start);
-  const overviewStart=source.indexOf('  function overviewFor(');
+  const start=source.indexOf('  function refreshSteam(activeId){'),end=source.indexOf('  async function stopAfterSteam',start);
+  const overviewStart=source.indexOf('  const cachedNames=new Map();');
   const overviewEnd=source.indexOf('  function syncOverview(',overviewStart);
   assert.ok(overviewStart>=0&&overviewEnd>overviewStart);
   const id=3000000000+index;
   const context={stopped:false,window:{downloadsStore:{m_DownloadItems:map},appStore:{GetAppOverviewByAppID:()=>({appid:id,local_per_client_data:{display_status:7}})}},
    api:null,patchUndo:[],appIds:new Map([['game'+index,id]]),lastJob:{app_name:'game'+index,state:'running',stage:'game',progress:42+index},syncOverview:()=>{}};
-  context.source=module==='GOGLibrary'?'gog':'epic';
+  context.libraryCache=undefined;
+ context.source=module==='GOGLibrary'?'gog':'epic';
   vm.createContext(context);
   vm.runInContext(source.slice(overviewStart,overviewEnd)+source.slice(start,end),context);
   context.refreshSteam();contexts.push(context);
@@ -156,11 +172,13 @@ for(const module of ['GOGLibrary','EpicGamesLibrary']){
    }
    const originalDetails=NativeStatus.prototype.GetDetailsText;
    const component=new NativeStatus();
-   const fiber={stateNode:component,return:null};
+   const listUpdates=[];
+   const row={props:{item:{appid:overview.appid}},forceUpdate(){listUpdates.push(data.status_percentage);}};
+   const fiber={stateNode:component,return:{stateNode:row,return:null}};
    const doc={querySelectorAll:()=>[{'__reactFiber$test':fiber}]};
    const context={
     console,document:doc,source,stopped:false,
-    api:null,patchUndo:[],starting:false,lastJob:undefined,
+    api:null,patchUndo:[],starting:false,lastJob:undefined,libraryCache:undefined,
     statusTimer:undefined,isGog:source==='gog',
     storeName:source,tools:source,collectionName:source,
     games:[game],jobListeners:new Set(),
@@ -279,6 +297,7 @@ for(const module of ['GOGLibrary','EpicGamesLibrary']){
     vm.runInContext('nativeDownloadFormatter=testFormatter',context);
 
     context.publishJob({...context.lastJob,progress:42,download_speed:100});
+    assert.equal(listUpdates.at(-1),42);
     assert.equal(renderedDetails.at(-1),'42% (104.9 MB/s)');
     assert.equal(formatCalls.at(-1).value,104857600);
     assert.equal(formatCalls.at(-1).options.bUseBinary1K,false);
