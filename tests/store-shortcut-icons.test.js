@@ -31,9 +31,11 @@ const context={
   isShortcutApp:()=>true,
   publishOverview:app=>app,
   log(){},
-  rpc:async method=>method==='GetStoreShortcutIcons'
-    ? {[eligibleEpic]:'epic',[eligibleGog]:'gog',[custom]:'gog'}
-    : {epic:'C:/plugin/epic-games.png',gog:'C:/plugin/gog.png'}
+  rpc:async method=>{
+    const providers={[eligibleEpic]:'epic',[eligibleGog]:'gog',[custom]:'gog'};
+    if(method==='GetStoreShortcutState')return {providers,icons:providers};
+    return {epic:'C:/plugin/epic-games.png',gog:'C:/plugin/gog.png'};
+  }
 };
 
 vm.runInNewContext(source.slice(start,end)+'\nwindow.iconTest={loadStoreShortcutIcons,observeShortcutIcons,storeShortcutIcon};',context);

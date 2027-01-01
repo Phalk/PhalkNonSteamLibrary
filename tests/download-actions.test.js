@@ -26,7 +26,7 @@ const vm=require('node:vm');
   const overview={appid:3000000000,local_per_client_data:{display_status:11,status_percentage:0,installed:true}};
    context.overviewStatus=new WeakMap();
   context.starting=false;
-  const syncStart=source.indexOf('  function localDownloadData('),syncEnd=source.indexOf('  function refreshSteam(activeId)',syncStart);
+  const syncStart=source.indexOf('  function localDownloadData('),syncEnd=source.indexOf('  function refreshSteam(activeId,subset)',syncStart);
   vm.runInContext(source.slice(syncStart,syncEnd),context);
   game.update_available=true;context.syncOverview(overview);assert.equal(overview.local_per_client_data.display_status,20);
   game.update_available=false;context.syncOverview(overview);assert.equal(overview.local_per_client_data.display_status,11);

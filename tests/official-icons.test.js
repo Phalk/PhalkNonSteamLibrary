@@ -41,10 +41,13 @@ async function setup(storage=new Map(),cachedSchema,links=link){
   assert.strictEqual(state.getAccount(),42,'Account must be initialized before inserting test rows');
   const row={achievements,unlocks:{WIN:123456789},source:'phalk-local'};state.rows.set(id,row);state.rows.set(other,row);
   win.MainWindowBrowserManager.m_lastLocation.pathname='/library/app/'+id;
+  state.prepareSelected(id,true);
+  await flush();
   return {state,requests,pending,storage,win,advance:ms=>now+=ms,select:n=>win.MainWindowBrowserManager.m_lastLocation.pathname='/library/app/'+n,getWrites:()=>writes,schema:n=>data.get(JSON.stringify(['achievements',n,'schema'])),progress:n=>data.get(JSON.stringify(['achievements',n,'user_achievements',user])),icon:(key,n=id)=>data.get(JSON.stringify(['achievements',n,'schema'])).groups[0].achievements.find(a=>a.api_name===key)};
 }
 (async()=>{
   const x=await setup();x.state.updateNative();
+  assert.equal(x.schema(other),undefined,'Unfocused achievements are not published');
   assert.equal(x.icon('WIN').icon_achieved,url('original'),'Local icons publish before the Steam response');
   assert(x.icon('local-4').icon_achieved.startsWith('data:image/svg+xml'));
   const progress=JSON.stringify(x.progress(id));

@@ -1,5 +1,5 @@
 const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
-const code=fs.readFileSync('.millennium/Dist/index.js','utf8').replace('  window.PhalkNonSteamLibrary={refresh:', '  window.testRows=rows;window.testIgdbEvents=igdbEvents;window.testIgdbHighlights=igdbHighlights;window.testActivityTime=activityTime;window.testActivityAttempted=activityAttempted;\n  window.PhalkNonSteamLibrary={refresh:');
+const code=fs.readFileSync('.millennium/Dist/index.js','utf8').replace('  window.PhalkNonSteamLibrary={refresh:', '  window.testGameTime={loadGameTime,saveGameTime,recordFirstPlay};window.testRows=rows;window.testIgdbEvents=igdbEvents;window.testIgdbHighlights=igdbHighlights;window.testActivityTime=activityTime;window.testActivityAttempted=activityAttempted;\n  window.PhalkNonSteamLibrary={refresh:');
 (async()=>{
   const local=3377499371,linked=3000000001,real=123;
   const app={appid:local,display_name:'Local',icon_data:'aGVsbG8=',custom_images_found:4,BIsModOrShortcut:()=>true,rt_last_time_played:1765000000};
@@ -26,15 +26,29 @@ const code=fs.readFileSync('.millennium/Dist/index.js','utf8').replace('  window
   const factory={5405:Section,info:function(){/* onCollapseStarted onCollapseComplete setBoxHeight */}};function webpack(id){return id==='info'?{Info}:mods[id]||factory[id]({}, {},webpack)}webpack.m=factory;
   const chunks=[];chunks.push=x=>{Object.assign(factory,x[1]);x[2](webpack)};
   const api={findModuleExport:predicate=>[Loader].find(predicate),beforePatch(t,k,cb){const old=t[k];t[k]=(...args)=>{cb(args);return old(...args)};return {unpatch(){t[k]=old}}}};
+  const primaryLinkNodes=['Store Page','DLC','Community Hub','Points Shop','Discussions','Guides','Workshop','Market','Support'].map(textContent=>({textContent,style:{display:''},isConnected:true}));
+  const document={querySelectorAll:selector=>selector.includes('.BkYwzsc5k-w-')||selector.includes('.M2eIHz4lBSM-')?primaryLinkNodes:[]};
   const linkedApp={appid:linked,display_name:'Linked',custom_images_found:4,BIsModOrShortcut:()=>true},nativeApp={appid:real,BIsModOrShortcut:()=>false},nativeDetails={unAppID:real,libraryAssets:{logoPosition:{pinnedPosition:'UpperCenter',nWidthPct:40,nHeightPct:30}}};mods[32558].H.GetAppData=id=>id===real?{details:nativeDetails}:details;const timers=[];const date=1760600000,day=new Date(date*1000);day.setHours(0,0,0,0);const dayBegin=day.getTime()/1000,nativeEvent={eEventType:8,rtEventTime:date,unUniqueID:"news"},base={m_mapActivityByDay:new Map([[dayBegin,{allEvents:[nativeEvent]}]]),m_bNoMoreHistoryAvailable:false};const activityMap=new Map([[real,base]]);let nativeLogoAvailable=true,shortcutLogoPosition={pinnedPosition:'UpperLeft',nWidthPct:100,nHeightPct:100};const logoStore={GetLogoImages:()=>({logoPosition:shortcutLogoPosition,rgLogoImages:['logo.png']}),GetAppDetails:id=>id===real&&nativeLogoAvailable?nativeDetails:undefined};const window={appDetailsStore:logoStore,urlStore:{
     BuildCachedAchievementIconURL:(id,file)=>"/cache/"+id+"/"+file,
     BuildStoreAppURL:(id,source)=>'https://store.steampowered.com/app/'+id+'/?snr='+source,
     ResolveURL:(kind,id)=>'https://steamcommunity.com/'+kind+'/'+id,
     BuildSteamURL:(kind,id)=>'steam://url/'+kind+'/'+id
   },SteamClient:{System:{OpenInSystemBrowser:url=>externalLinks.push(url)}},appActivityStore:{m_mapAppActivity:activityMap,GetAppActivity(id){return activityMap.get(id)}},MILLENNIUM_API:api,appStore:{m_mapApps:new Map([[local,app],[linked,linkedApp],[real,nativeApp]]),GetAppOverviewByAppID:id=>id===local?app:id===real?nativeApp:id===linked?linkedApp:undefined},friendStore:{currentUserSteamID:{ConvertTo64BitString:()=> '76561198000000000',GetAccountID:()=>42},GetFriendState:()=>({persona:{m_strPlayerName:'Player'}})},location:{pathname:'/library/app/'+local}};
-  await require('./frontend-test-helper.cjs').runFrontend(code,{window,document:{},console,URL,webpackChunksteamui:chunks,
+  const gameTimeReads=[],gameTimeWrites=[],savedTimes=new Map();
+  await require('./frontend-test-helper.cjs').runFrontend(code,{window,document,console,URL,webpackChunksteamui:chunks,
     setTimeout:(f,ms)=>timers.push(f),clearTimeout(){},
-    Millennium:{callServerMethod:async(p,m)=>{
+    Millennium:{callServerMethod:async(p,m,args)=>{
+      if(m==='GetGameTime'){
+        const {appid}=JSON.parse(args.payload);
+        gameTimeReads.push(appid);
+        return savedTimes.has(appid)?{saved:savedTimes.get(appid)}:{new:true,storeAdded:'2023-01-01T00:00:00Z',steamAdded:1700000000};
+      }
+      if(m==='SaveGameTime'){
+        const {appid,value}=JSON.parse(args.payload);
+        gameTimeWrites.push(appid);
+        savedTimes.set(appid,value);
+        return {saved:value};
+      }
       if(m==='GetSteamLinks')return {links};
       if(m==='GetUserDocument'||m==='GetFrontendCache')return {ok:true,entries:{}};
       if(m==='UpdateFrontendCache')return {ok:true};
@@ -74,11 +88,78 @@ const code=fs.readFileSync('.millennium/Dist/index.js','utf8').replace('  window
   assert.equal(urls.ResolveURL('GameHub',local),'https://www.phalk.net/profiles/game?name=Local');
   assert.equal(urls.BuildStoreAppURL(linked,'unrelated'),'https://store.steampowered.com/app/'+linked+'/?snr=unrelated');
   assert.equal(urls.ResolveURL('UserAchievementsPage',local),'https://steamcommunity.com/UserAchievementsPage/'+local);
+  assert.equal(urls.BuildStoreAppURL(local,'primarylinks'),undefined,'Unlinked shortcuts hide Steam Store Page');
+  assert.equal(urls.ResolveURL('GameHubDiscussions',local),'https://www.phalk.net/profiles/forum','Unlinked shortcuts route discussions to the Phalk forum');
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(local,'gog');
+  assert.equal(primaryLinkNodes[0].style.display,'none','GOG Store Page is hidden while its store URL is empty');
+  assert.equal(primaryLinkNodes[2].style.display,'','Phalk link remains visible');
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(local,'gog','https://www.gog.com/en/game/local');
+  assert.equal(primaryLinkNodes[0].style.display,'','GOG Store Page remains visible');
+  assert.equal(primaryLinkNodes[2].style.display,'','GOG Community Hub remains visible');
+  assert.equal(primaryLinkNodes[4].style.display,'','Phalk link remains visible');
+  assert.equal(primaryLinkNodes[5].style.display,'none','GOG Guides is hidden');
+  assert.equal(urls.BuildStoreAppURL(local,'primarylinks'),'https://www.gog.com/en/game/local','GOG Store Page uses the game slug');
+  assert.equal(urls.ResolveURL('GameHub',local),'https://www.phalk.net/profiles/game?name=Local');
+  assert.equal(urls.ResolveURL('GameHubDiscussions',local),'https://www.phalk.net/profiles/forum');
+  assert.equal(urls.ResolveURL('GameHubGuides',local),undefined,'GOG hides Steam guides');
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(local,'epic','https://store.epicgames.com/p/local');
+  assert.equal(primaryLinkNodes[0].style.display,'','Epic Store Page remains visible');
+  assert.equal(primaryLinkNodes[2].style.display,'','Phalk link remains visible');
+  assert.equal(primaryLinkNodes[4].style.display,'','Phalk link remains visible');
+  assert.equal(urls.BuildStoreAppURL(local,'primarylinks'),'https://store.epicgames.com/p/local','Epic Store Page uses the game slug');
+  assert.equal(urls.ResolveURL('GameHub',local),'https://www.phalk.net/profiles/game?name=Local');
+  assert.equal(urls.ResolveURL('GameHubDiscussions',local),'https://www.phalk.net/profiles/forum');
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(local);
+  assert.equal(primaryLinkNodes[0].style.display,'none','Unlinked shortcut Store Page is hidden');
+  assert.equal(primaryLinkNodes[2].style.display,'','Unlinked shortcut Community Hub remains visible');
+  assert.equal(primaryLinkNodes[4].style.display,'','Unlinked shortcut Discussions remain visible');
+  const positions=[];
+  const bar={style:{visibility:''},isConnected:true,__reactFiber$test:{return:{stateNode:{
+    CalculateLinkPositions(){positions.push(slots.map(slot=>slot.style.width==='0px'?0:100));}
+  }}}};
+  const slots=primaryLinkNodes.map(node=>{
+    const slot={style:{display:'',visibility:'',width:'',marginInlineEnd:'24px'},closest:()=>bar};
+    node.closest=()=>slot;
+    return slot;
+  });
+  const query=document.querySelectorAll;
+  document.querySelectorAll=selector=>selector==='.dK5e9X-GnA8-'?[bar]:query(selector);
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(local,'epic');
+  assert.equal(slots[0].style.display,'','Steam can still measure the first slot');
+  assert.equal(slots[0].style.visibility,'hidden');
+  assert.equal(slots[0].style.width,'0px');
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(local,'epic','https://store.epicgames.com/p/local');
+  assert.equal(slots[0].style.visibility,'');
+  assert.equal(slots[0].style.width,'');
+  assert.equal(slots[0].style.marginInlineEnd,'24px');
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(local);
+  assert.deepEqual(positions.at(-1),[0,0,100,0,100,0,0,0,0]);
+  window.location.pathname='/library/app/'+linked;
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(linked);
+  assert.deepEqual(positions.at(-1),Array(9).fill(100),'Recalculate after restoring a linked game');
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(linked,'gog','https://www.gog.com/en/game/linked');
+  assert.deepEqual(positions.at(-1),[100,0,100,0,100,0,0,0,0]);
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(linked,'epic','https://store.epicgames.com/p/linked');
+  assert.deepEqual(positions.at(-1),[100,0,100,0,100,0,0,0,0]);
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(linked);
+  window.location.pathname='/library/app/'+local;
+  document.querySelectorAll=query;
+  for(const node of primaryLinkNodes)delete node.closest;
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(local);
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(linked,'gog','https://www.gog.com/en/game/linked');
+  assert.equal(urls.BuildStoreAppURL(linked,'primarylinks'),'https://www.gog.com/en/game/linked','GOG Store Page takes priority over a Steam link');
+  assert.equal(urls.ResolveURL('GameHub',linked),'https://www.phalk.net/profiles/game?name=Linked');
+  assert.equal(urls.ResolveURL('GameHubDiscussions',linked),'https://www.phalk.net/profiles/forum');
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(linked,'epic','https://store.epicgames.com/p/linked');
+  assert.equal(urls.BuildStoreAppURL(linked,'primarylinks'),'https://store.epicgames.com/p/linked','Epic Store Page takes priority over a Steam link');
+  assert.equal(urls.ResolveURL('GameHub',linked),'https://www.phalk.net/profiles/game?name=Linked');
+  assert.equal(urls.BuildSteamURL('GameHubDiscussions',linked),'https://www.phalk.net/profiles/forum');
+  window.PhalkNonSteamLibrary.setStoreShortcutIcon(linked);
   links[local].igdb_id=99;
   await timers.find(fn=>fn.name==='refreshViewedMetadata')();
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(urls.BuildStoreAppURL(local,'primarylinks'),'https://www.phalk.net/profiles/game?name=Local');
-  assert.equal(urls.BuildSteamURL('HelpAppPage',local),'https://www.phalk.net/profiles/game?name=Local');
+  assert.equal(urls.BuildStoreAppURL(local,'primarylinks'),undefined);
+  assert.equal(urls.BuildSteamURL('HelpAppPage',local),undefined);
   const localFeed=await new Loader(local).LoadCommunityContentAndVotes(local,1);
   assert.equal(localFeed.vecContent.length,2);
   assert.equal(localFeed.vecContent[0].preview_image_url,'https://images.igdb.com/igdb/image/upload/t_screenshot_big/abc.jpg');
@@ -130,6 +211,30 @@ const code=fs.readFileSync('.millennium/Dist/index.js','utf8').replace('  window
   assert.equal(JSON.parse(base.GetAchievementMapCache())[0][0],'NATIVE_WIN');
   assert.equal(base.m_mapActivityByDay.get(dayBegin).allEvents.length,1);
   assert.equal(base.m_mapActivityByDay.get(dayBegin).allEvents[0],nativeEvent);
+  const timeApi=window.testGameTime;
+  const state=timeApi.loadGameTime(local);
+  const savedTime=await state.ready;
+  assert.equal(savedTime.added,1672531200,'Store date precedes Steam date');
+  assert.equal(savedTime.first,undefined,'Last played is not a first session');
+  assert.deepEqual(gameTimeReads,[local],'Only the active shortcut is queried');
+  const events=()=>window.appActivityStore.GetAppActivity(local).appActivityByDay.flatMap(day=>day.events).filter(e=>e.unUniqueID?.startsWith('phalk_time_'));
+  assert.deepEqual(Array.from(events(),e=>e.eEventType),[3]);
+  assert.deepEqual(Array.from(events()[0].GetFilteredAppIds()),[local]);
+  timeApi.recordFirstPlay(local,1710000000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(Array.from(events(),e=>e.eEventType),[30,3]);
+  await timeApi.saveGameTime(state,{...state.value,hideAdded:true,first:1710000001,firstEdited:true});
+  assert.deepEqual(Array.from(events(),e=>e.eEventType),[30]);
+  assert.equal(events()[0].rtEventTime,1710000001);
+  await timeApi.saveGameTime(state,{...state.value,hideFirst:true,hideAdded:false});
+  assert.deepEqual(Array.from(events(),e=>e.eEventType),[3]);
+  window.location.pathname='/library/app/'+linked;
+  window.appActivityStore.GetAppActivity(linked);
+  window.location.pathname='/library/app/'+local;
+  window.appActivityStore.GetAppActivity(local);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert(!gameTimeWrites.includes(linked),'A superseded selection must not seed its cache');
+  assert.deepEqual(Array.from(events(),e=>e.eEventType),[3]);
   const restored={m_mapActivityByDay:new Map([[dayBegin,{allEvents:[nativeEvent]}]]),m_bNoMoreHistoryAvailable:true};
   activityMap.set(local,restored);
   assert(window.appActivityStore.GetAppActivity(local).appActivityByDay[0].events.includes(nativeEvent));

@@ -207,7 +207,7 @@ local function epicState(account)
 end
 
 local updateCache = {}
-local function listEpicGames(account)
+local function listEpicGames(account,focusedName)
   local credentials, err = epicState(account)
   if not credentials then return nil, err end
   local url, games, seen = libraryUrl, {}, {}
@@ -222,19 +222,30 @@ local function listEpicGames(account)
     for _, record in ipairs(payload.records or {}) do
       local metadata = type(record.metadata) == 'table' and record.metadata or {}
       local appName = record.appName or metadata.appName or metadata.app_name
-      local title = record.title or metadata.title or metadata.displayName or metadata.name
-      local displayTitle = type(title) == 'string' and title or appName
-      local titleKind = type(displayTitle) == 'string' and displayTitle:lower() or ''
-      local isNonGame = record.recordType ~= nil and record.recordType ~= 'APPLICATION'
-        or titleKind:match('%s*[%(%[]%s*demo%s*[%]%)]%s*$') ~= nil
-        or titleKind:match('%s*[%(%[]%s*playtest%s*[%]%)]%s*$') ~= nil
-        or titleKind:match('%s*[%(%[]%s*dlc%s*[%]%)]%s*$') ~= nil
-        or titleKind:match('%s+demo%s*$') ~= nil
-        or titleKind:match('%s+playtest%s*$') ~= nil
-        or titleKind:match('%s+dlc%s*$') ~= nil
-      if type(appName) == 'string' and appName:match('^[%w%._%-]+$') and not seen[appName] and not isNonGame then
-        seen[appName] = true
-        games[#games + 1] = { app_name = appName, title = displayTitle }
+      if focusedName then
+        if appName==focusedName then
+          return {added=shared.acquisitionDate(record) or shared.acquisitionDate(metadata)}
+        end
+      else
+        local title = record.title or metadata.title or metadata.displayName or metadata.name
+        local slug=record.urlSlug or metadata.urlSlug or record.productSlug or metadata.productSlug or record.storeSlug or metadata.storeSlug
+        if type(slug)=='string' then slug=slug:gsub('^/+',''):gsub('/home/?$',''):gsub('/+$','') else slug=nil end
+        local storeUrl=type(record.storeUrl)=='string' and record.storeUrl:match('^https://store%.epicgames%.com/p/[%w_/%-]+$') and record.storeUrl
+          or type(metadata.storeUrl)=='string' and metadata.storeUrl:match('^https://store%.epicgames%.com/p/[%w_/%-]+$') and metadata.storeUrl
+          or slug and slug~='' and 'https://store.epicgames.com/p/'..slug
+        local displayTitle = type(title) == 'string' and title or appName
+        local titleKind = type(displayTitle) == 'string' and displayTitle:lower() or ''
+        local isNonGame = record.recordType ~= nil and record.recordType ~= 'APPLICATION'
+          or titleKind:match('%s*[%(%[]%s*demo%s*[%]%)]%s*$') ~= nil
+          or titleKind:match('%s*[%(%[]%s*playtest%s*[%]%)]%s*$') ~= nil
+          or titleKind:match('%s*[%(%[]%s*dlc%s*[%]%)]%s*$') ~= nil
+          or titleKind:match('%s+demo%s*$') ~= nil
+          or titleKind:match('%s+playtest%s*$') ~= nil
+          or titleKind:match('%s+dlc%s*$') ~= nil
+        if type(appName) == 'string' and appName:match('^[%w%._%-]+$') and not seen[appName] and not isNonGame then
+          seen[appName] = true
+          games[#games + 1] = { app_name = appName, title = displayTitle, store_url=storeUrl, added=shared.acquisitionDate(record) or shared.acquisitionDate(metadata) }
+        end
       end
     end
     local cursor = payload.responseMetadata and payload.responseMetadata.nextCursor
@@ -243,6 +254,41 @@ local function listEpicGames(account)
   end
   table.sort(games, function(a, b) return a.title:lower() < b.title:lower() end)
   return games
+end
+
+local queryInfo,stopInfo=shared.infoLookup(spawnStage,readTail)
+local function epicStoreURL(account,appName)
+  if not safeAppName(appName) then return {} end
+  local info=readJson(fs.join(legendaryConfig,'metadata',appName..'.json'))
+  if type(info)~='table' then
+    local result=queryInfo(account,appName,legendaryPath,{'info',appName,'--json','--platform','Windows'})
+    if result.pending or result.error then return result end
+    info=result.info
+  end
+  if type(info)~='table' then return {} end
+  local assets=type(info.asset_infos)=='table' and info.asset_infos or {}
+  local asset=type(info.asset_info)=='table' and info.asset_info
+    or type(assets.Windows)=='table' and assets.Windows
+    or type(assets.windows)=='table' and assets.windows or {}
+  local metadata=type(info.metadata)=='table' and info.metadata or {}
+  local namespace=info.namespace or asset.namespace or metadata.namespace or info.catalog_namespace
+  if type(namespace)~='string' or not namespace:match('^[%w%-]+$') then return {} end
+  local query='query { Catalog { game: catalogNs(namespace: "'..namespace..'") { mappings(pageType: "productHome") { pageSlug pageType } } } }'
+  local response,payload=request('POST','https://launcher.store.epicgames.com/graphql',json.encode({query=query}),{
+    ['Content-Type']='application/json',Accept='application/json',
+    ['User-Agent']='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 EpicGamesLauncher'
+  })
+  if not response or tonumber(response.status)~=200 or type(payload)~='table' then return {} end
+  local mappings=payload.data and payload.data.Catalog and payload.data.Catalog.game and payload.data.Catalog.game.mappings
+  for _,mapping in ipairs(mappings or {}) do
+    local slug=mapping.pageSlug
+    if mapping.pageType=='productHome' and type(slug)=='string' and slug:match('^[%w_/%-]+$') then
+      slug=slug:gsub('^/+',''):gsub('/home/?$',''):gsub('/+$','')
+      if slug~='' then return {store_url='https://store.epicgames.com/p/'..slug} end
+      break
+    end
+  end
+  return {}
 end
 
 local function externalInstallPaths(games)
@@ -511,7 +557,13 @@ function store.validCloudGame(game)
 end
 
 local function storeAction(account, action, requestValue)
-  if action == 'size' then
+  if action == 'acquisition' then
+    local name=requestValue.app_name
+    if not safeAppName(name) then return {} end
+    return listEpicGames(account,name) or {}
+  elseif action == 'store-url' then
+    return epicStoreURL(account,requestValue.app_name)
+  elseif action == 'size' then
     local name = requestValue.app_name
     if not safeAppName(name) or not fs.is_file(legendaryPath) or not sessionMatches(account) then return {bytes=0} end
     return querySize(account, name, legendaryPath, {'info',name,'--json','--platform','Windows'})
@@ -572,6 +624,7 @@ function EpicGamesRPC(payload)
 end
 
 function M.shutdown()
+  stopInfo()
   shared.shutdown(store, stopSize)
 end
 

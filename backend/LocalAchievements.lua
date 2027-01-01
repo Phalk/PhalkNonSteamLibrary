@@ -777,7 +777,7 @@ local frontend = [==========[
   function steamTemplateFromItems(id,native,items){
     const app=window.appStore?.GetAppOverviewByAppID?.(id)||window.appStore?.m_mapApps?.get(id|0);
     return {appid:String(id),source:'steam-template',key:String(native),title:app?.display_name||app?.strDisplayName||linked(id)?.name||'Steam achievements',
-      manualEligible:true,manualOptIn:true,achievements:items.map(item=>({...item})),unlocks:{}};
+      manualEligible:true,manualOptIn:false,achievements:items.map(item=>({...item})),unlocks:{}};
   }
   function fallbackIcon(id, rarity, locked, icon) {
     if (!icon) return undefined;
@@ -957,8 +957,10 @@ local frontend = [==========[
       if(!rows.size)return;
       const user=window.friendStore?.currentUserSteamID?.ConvertTo64BitString?.(), available=queryClients();
       const indexes=new Map(); for (const client of available) if(typeof client.getQueryState!=='function')try { indexes.set(client,new Map(client.getQueryCache().getAll().filter(q=>q.queryKey?.[0]==='achievements').map(q=>[JSON.stringify(q.queryKey),q]))); } catch {}
-      for (const [id,row] of [...rows].sort((a,b)=>Number(b[0]===viewedApp())-Number(a[0]===viewedApp()))) {
-        if(!row.achievements.length)continue;
+      const activeIds=new Set([viewedApp(),...runningShortcuts(true)]);
+      for(const id of activeIds){
+        const row=rows.get(id);
+        if(!row?.achievements?.length)continue;
         const q=compiledRow(id,user,row);
         for(const client of available)for(const value of q.entries)setQuery(client,value,indexes.get(client));
         const progress=window.appAchievementProgressCache?.m_achievementProgress?.mapCache;
@@ -1066,7 +1068,16 @@ local frontend = [==========[
     const row=rows.get(id);
     const automatic=row&&['phalk-local','local-progress','gog','epic','retroachievements'].includes(row.source);
     if(!row&&!force||row&&!reset&&!isManualRow(row)&&!(includeLocal&&automatic))return;
+    let rowEntries=[];
+    if(row?.achievements?.length){
+      const user=window.friendStore?.currentUserSteamID?.ConvertTo64BitString?.();
+      try{rowEntries=compiledRow(id,user,row).entries;}catch(error){log('Manual achievement query refresh',id,error);}
+    }
     rows.delete(id);schemaCache.delete(id);restoredRows.delete(id);
+    for(const client of queryClients())for(const entry of rowEntries){
+      restoreNativeQuery(client,entry.key);
+      try{client.invalidateQueries?.({queryKey:entry.key,exact:true});}catch{}
+    }
     for(const [key,entry] of pinned)if(entry.id===id){
       pinned.delete(key);
     }
@@ -1271,7 +1282,7 @@ local frontend = [==========[
         const progress=manualProgress(user,id);
         const matches=progress?.source==='ra-template'&&progress.key===String(result.id);
         const resolved={appid:String(id),source:'ra-template',key:String(result.id),steamApp:officialApp(id),title,manualEligible:true,
-          manualOptIn:matches?progress.manualOptIn===true:true,achievements,
+          manualOptIn:matches&&progress.manualOptIn===true,achievements,
           unlocks:matches?Object.fromEntries(Object.entries(progress.unlocks||{}).filter(([id])=>ids.has(id))):{}};
         if(!await saveManualRow(id,resolved,user))return {state:'unavailable'};
         return {state:'matched',row:resolved};
@@ -1286,18 +1297,16 @@ local frontend = [==========[
   function ManualAchievementPropertiesPanel({appid}){
     const React=window.SP_REACT,h=React.createElement,id=Number(appid)>>>0;
     const steamUser=(window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.();
-    const [,refresh]=React.useState(0),[result,setResult]=React.useState({state:'checking'}),[message,setMessage]=React.useState(''),[search,setSearch]=React.useState('');
+    const [,refresh]=React.useState(0),[message,setMessage]=React.useState(''),[search,setSearch]=React.useState('');
     const ui=useSettingsUI();
     React.useEffect(()=>{
       let active=true;
-      setResult({state:'checking'});
       const user=prepareSelected(id,true);
-      if(user)manualTemplate(id,true).then(value=>{if(active&&account===user)setResult(value);});
-      else setResult({state:'unavailable'});
+      if(user)manualTemplate(id,true);
       const interval=setInterval(()=>refresh(value=>value+1),500);
       return()=>{active=false;clearInterval(interval);};
     },[id,steamUser,retroSettingsGeneration]);
-    const row=rows.get(id),local=localTemplates.get(id),enabled=isManualRow(row)&&row.manualOptIn===true;
+    const row=rows.get(id),enabled=isManualRow(row)&&row.manualOptIn===true;
     if(row?.source==='local-progress'){
       return ui.section('Manual Achievements',ui.status('A local progress file was detected. Manual achievements are disabled.'));
     }
@@ -1306,28 +1315,11 @@ local frontend = [==========[
         'This game uses its local progress file.':row.source==='retroachievements'?
         'This game uses progress from your RetroAchievements account.':'This game already has achievements from another source.'));
     }
-    if(!enabled&&!local&&result.state!=='matched')return ui.section('Manual Achievements',ui.status(({
-      checking:'Looking for achievements in Steam and RetroAchievements?',
-      official:'This game already has official Steam achievements.',
-      ambiguous:'More than one RetroAchievements game has this title.',
-      unconfigured:'No Steam achievements found. Configure RetroAchievements to search there.',
-      missing:'No achievements found for this game.',
-      other:'This game already has achievements from another source.',
-      unavailable:'Could not check achievements. Reopen this page to retry.'
-    })[result.state]));
-    async function toggle(checked){
-      const saved=savedManualRow(id);
-      const expected=local||result.row;
-      const existing=row||local||(saved?.source===expected?.source?saved:expected);
-      if(!existing)return;
-      if(await saveManualRow(id,{...existing,manualOptIn:checked})){setMessage('');refresh(value=>value+1);}
-      else setMessage('Could not save manual achievements.');
-    }
+    if(!enabled)return ui.section('Manual Achievements',ui.status('Enable manual achievements in the game properties under Achievement source.'));
     const items=enabled?[...row.achievements].sort((a,b)=>String(a.name).localeCompare(String(b.name))):[];
     const query=search.trim().toLocaleLowerCase();
     const visibleItems=query?items.filter(item=>`${item.name||''} ${item.description||''}`.toLocaleLowerCase().includes(query)):items;
     return ui.section('Manual Achievements',
-      ui.toggle('Enable manual achievements',enabled,toggle),
       enabled?ui.status(row.source==='local-template'?'Using achievements.json. The game’s progress file will take over once it exists.':
         row.source==='ra-template'?'RetroAchievements unlocks are saved locally.':'Achievement unlocks are saved locally.'):null,
       enabled?ui.text('Search achievements',search,setSearch,{placeholder:'Search by name or description'}):null,
@@ -1409,14 +1401,16 @@ local frontend = [==========[
       account=user;selectedScan=undefined;
     }
     const preferenceUser=String(user);
-    for(const namespace of ['achievements','definitions']){
-      const state=frontendCache(namespace);
-      if(state&&!state.loaded&&!state.loading&&Date.now()>=state.retryAfter){
-        loadFrontendCache(namespace).then(loaded=>{
-          if(loaded?.loaded&&!stopped&&account===user&&frontendCacheActive(loaded)){
-            restoredRows.clear();
-            prepareSelected(viewedApp(),silent);
-          }
+    if(id>=0x80000000||steamManualChecks.get(id)?.value===true){
+      const pending=['achievements','definitions'].filter(namespace=>{
+        const state=frontendCache(namespace);
+        return state&&!state.loaded&&!state.loading&&Date.now()>=state.retryAfter;
+      });
+      if(pending.length){
+        Promise.all(pending.map(loadFrontendCache)).then(states=>{
+          if(stopped||account!==user||!states.some(state=>state?.loaded&&frontendCacheActive(state)))return;
+          restoredRows.delete(id);
+          prepareSelected(viewedApp(),silent);
         });
       }
     }
@@ -1549,6 +1543,8 @@ local frontend = [==========[
     if(stopped)return;clearTimeout(runningTimer);const started=Date.now();let delay=1000;
     try{
       const running=runningShortcuts(true);
+      const focused=viewedApp();
+      if(running.has(focused)&&!runningSessions.has(focused))recordFirstPlay(focused,Math.floor(Date.now()/1000));
       for(const id of runningSessions.keys()){
         if(running.has(id))continue;
         runningSessions.delete(id);
@@ -1564,6 +1560,8 @@ local frontend = [==========[
       }
       if(!running.size)return;
       const user=prepareSelected(0,true);if(!user)return;
+      await loadFrontendCache('achievements');
+      if(stopped||account!==user)return;
       if(busy){delay=250;return;}
       const ids=[...running];
       const tracked=ids;
@@ -1605,7 +1603,7 @@ local frontend = [==========[
       if(targetId===undefined)selectedScan=selected;
       const candidate=Number(selected)>>>0, isShortcut=candidate>=0x80000000&&(apps.has(candidate)||apps.has(candidate|0));
       if(isShortcut){
-        await loadFrontendCache('achievements');
+        await Promise.all(['achievements','definitions'].map(loadFrontendCache));
         if(stopped||account!==user)return;
         if(restoreRow(candidate))updateNative();
       }

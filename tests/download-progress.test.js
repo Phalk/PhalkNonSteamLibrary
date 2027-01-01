@@ -106,7 +106,7 @@ for(const module of ['GOGLibrary','EpicGamesLibrary']){
  const contexts=[];
  for(const [index,module] of ['GOGLibrary','EpicGamesLibrary'].entries()){
   const source=fs.readFileSync('backend/PhalkLibrary.lua','utf8');
-  const start=source.indexOf('  function refreshSteam(activeId){'),end=source.indexOf('  async function stopAfterSteam',start);
+  const start=source.indexOf('  function refreshSteam(activeId,subset){'),end=source.indexOf('  async function stopAfterSteam',start);
   const overviewStart=source.indexOf('  const cachedNames=new Map();');
   const overviewEnd=source.indexOf('  function syncOverview(',overviewStart);
   assert.ok(overviewStart>=0&&overviewEnd>overviewStart);

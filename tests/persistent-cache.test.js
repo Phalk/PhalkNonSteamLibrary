@@ -93,6 +93,7 @@ async function setup(storage=new Map(),initial=1000000000,account=42){
   assert.equal(cleanupStore.get('PhalkLocalAchievements.igdb.v2.search.game'),'old');
   assert.equal(cleanupStore.get('other.plugin'),'keep');
   const first=await setup();
+  assert.deepEqual(first.calls.filter(([m])=>m==='GetFrontendCache').map(([,args])=>JSON.parse(args.payload).namespace),['library'],'Startup only reads library cache');
   await Promise.all([first.state.loadSteamDetails(native),first.state.loadSteamDetails(native)]);
   await flush();
   assert.equal(first.calls.filter(([m])=>m==='SteamGameDetails').length,1);
@@ -100,7 +101,7 @@ async function setup(storage=new Map(),initial=1000000000,account=42){
   restart.win.appDetailsStore={GetAppData:()=>details};
   const details={};
   restart.state.acceptLinks({[id]:{steam_appid:native,name:'Local'}});
-  restart.state.prepareSteamMetadata(id,native);
+  await restart.state.prepareSteamMetadata(id,native);
   assert.equal(details.descriptionsData.strSnippet,'Cached story');
   assert.equal(restart.calls.filter(([m])=>m==='SteamGameDetails').length,0);
   restart.advance(86400001);

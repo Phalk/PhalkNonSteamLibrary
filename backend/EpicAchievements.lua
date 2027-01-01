@@ -241,6 +241,21 @@ local function matchAsset(items,game)
   end
   return found
 end
+function GetEpicAcquisitionDate(game,steamAccount)
+  local provider,name=config.storeShortcut(game)
+  if provider~='epic' then return end
+  local cached=assetCache[steamAccount]
+  local items=cached and cached.items
+  if not items then return end
+  local shared=require('phalk_store')
+  for _,record in ipairs(items) do
+    local metadata=type(record.metadata)=='table' and record.metadata or {}
+    if (record.appName or metadata.appName or metadata.app_name)==name then
+      return shared.acquisitionDate(record) or shared.acquisitionDate(metadata)
+    end
+  end
+end
+
 function GetEpicPlaytime(game,steamAccount)
   if type(game)~='table'or not validAccount(steamAccount)or config.storeShortcut(game)=='gog' then return nil end
   local token,s=state(steamAccount);if not token then return nil end
@@ -266,6 +281,7 @@ function GetEpicPlaytime(game,steamAccount)
       if type(record)=='table'and type(record.artifactId)=='string'then
         local seconds=tonumber(record.totalTime)
         if seconds and seconds>0 then
+          local firstPlayed=record.firstPlayed or record.firstPlayedAt or record.first_played or record.first_played_at
           local rawLast=record.lastPlayed or record.last_played or record.lastPlayedAt or record.last_played_at or record.lastSession or record.last_session
           local lastPlayed=tonumber(rawLast)
           if not lastPlayed and type(rawLast)=='string' then
@@ -280,7 +296,8 @@ function GetEpicPlaytime(game,steamAccount)
           if type(previous)=='table' then
             if seconds>previous.seconds then previous.seconds=seconds end
             if lastPlayed and lastPlayed>(previous.lastPlayed or 0) then previous.lastPlayed=math.floor(lastPlayed) end
-          else totals[record.artifactId]={seconds=seconds,lastPlayed=lastPlayed} end
+            if not previous.firstPlayed then previous.firstPlayed=firstPlayed end
+          else totals[record.artifactId]={seconds=seconds,lastPlayed=lastPlayed,firstPlayed=firstPlayed} end
         end
       end
     end
@@ -289,7 +306,7 @@ function GetEpicPlaytime(game,steamAccount)
   local record=totals[appName]
   if not record then for id,value in pairs(totals)do if id:lower()==appName:lower()then record=value;break end end end
   if type(record)=='number' then return math.floor(record/60) end
-  return math.floor(((record and record.seconds)or 0)/60),record and record.lastPlayed or nil
+  return math.floor(((record and record.seconds)or 0)/60),record and record.lastPlayed or nil,record and record.firstPlayed or nil
 end
 local schemaQuery=[[query Achievement($SandboxId: String!, $Locale: String!) { Achievement { productAchievementsRecordBySandbox(sandboxId: $SandboxId, locale: $Locale) { productId achievements { achievement { name hidden unlockedDisplayName unlockedDescription unlockedIconLink lockedIconLink XP rarity { percent } } } } } }]]
 local playerQuery=[[query playerProfileAchievementsByProductId($EpicAccountId: String!, $ProductId: String!) { PlayerProfile { playerProfile(epicAccountId: $EpicAccountId) { productAchievements(productId: $ProductId) { ... on PlayerProductAchievementsResponseSuccess { data { playerAchievements { playerAchievement { achievementName unlocked unlockDate } } } } } } } }]]

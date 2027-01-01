@@ -179,6 +179,7 @@ end
 local userDocuments = {
   ['manual-achievements'] = true,
   ['activity-posts'] = true,
+  ['game-time'] = true,
 
   ['preferences'] = true
 }

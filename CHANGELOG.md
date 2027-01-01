@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0
+
+- Reworked backend persistence around a dedicated storage layer. Account data, credentials, user documents, frontend caches, music files, tools and temporary work now use separate paths under Millennium's plugin data directory instead of Steam databases or scattered plugin files.
+- Added validated, account-scoped storage and bounded frontend caches with expiry, pruning, invalidation and recovery from invalid cache files. JSON updates use verified writes so a failed save does not replace the previous valid data.
+- Added upgrade handling for existing installs. It moves supported shortcut links, account sessions and IGDB credentials into the new storage layout, records upgrade completion, and cleans up verified legacy files and obsolete store data.
+- Consolidated backend process and filesystem helpers for safe path handling, owned-file cleanup, durable moves, subprocess capture and detaching. Store and feature processes now write through centralized rotating logs in `log`, with limits and cleanup for old tool logs.
+- Updated Epic and GOG achievement backends to resolve store shortcuts from their native identifiers, isolate account state, and expire negative achievement lookups so a prior miss does not block future checks indefinitely.
+- Moved game-music track indexing, tool settings, executables and temporary downloads into managed storage. Startup recovers interrupted jobs and removes unreferenced audio files; replacing or removing a track preserves shared files used by other games.
+- Improved cloud-save process handling and routed cloud operations through centralized process logging.
+- Added **Download art** in Epic and GOG settings to link eligible shortcuts and fill missing artwork across the selected store's library. The operation shows its current game, estimated progress and ETA, can be cancelled, and keeps its status when settings are reopened.
+- Improved artwork matching and fallback. SteamGridDB can search by game title when there is no Steam link, return a Steam AppID that can be linked, and continue when Steam artwork is unavailable. IGDB-linked games can retry missing artwork, and logos remain visible with default placement when Steam layout data is unavailable.
+- Improved Steam shortcut presentation and updates. Store icons and installation status restore from cache sooner, and library changes such as downloads and install-state updates refresh without requiring interaction with the game list or switching focus.
+- Improved Epic and GOG library startup and cache behavior, including non-Steam shortcut loading and installation-state restoration.
+- Improved achievement loading and caching for Steam, Epic Games and GOG, including refreshes for games whose achievement data was already cached.
+- Playtime editing now happens in a Python editor that closes Steam before saving, so Steam no longer overwrites the new values. Game properties show the current values as read-only.
+
 ## 0.4.0
 
 - Epic Games and GOG downloads now show their percentage and real-time download speed directly in Steam's native interface, on desktop and in Big Picture.

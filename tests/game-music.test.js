@@ -1,5 +1,5 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=fs.readFileSync('.millennium/Dist/index.js','utf8').replace('  readSettings().then(value =>', '  window.testMusic={tick,callBackend,recoverAudio,streamFailures,audioRetryUntil,activate:(id,player)=>{selected=id;audio=player;return generation},setSelected:id=>{selected=id},getSelected:()=>selected};\n  readSettings().then(value =>');
+const source=fs.readFileSync('.millennium/Dist/index.js','utf8').replace('  initialSettings.then(value =>', '  window.testMusic={tick,callBackend,recoverAudio,streamFailures,audioRetryUntil,activate:(id,player)=>{selected=id;audio=player;return generation},setSelected:id=>{selected=id},getSelected:()=>selected};\n  initialSettings.then(value =>');
 (async()=>{
   let introVisible=true,now=10000,focused={getAttribute:k=>k==='data-appid'?'3000000001':null,querySelectorAll:()=>[]},unblock;
   const doc={

@@ -219,7 +219,7 @@ function GetGOGPlaytime(game,steamAccount)
   end
   local data=decode(response);local minutes=data and tonumber(data.time_sum)
   if not minutes or minutes<0 or minutes>2147483647 then return nil end
-  local lastPlayed
+  local lastPlayed, firstPlayed
   local sessions=data and (data.items or data.sessions or data.records)
   if type(sessions)=='table' then
     for _,session in ipairs(sessions) do
@@ -236,11 +236,12 @@ function GetGOGPlaytime(game,steamAccount)
         if stamp and stamp>0 then
           if stamp>100000000000 then stamp=math.floor(stamp/1000) end
           if stamp> (lastPlayed or 0) then lastPlayed=math.floor(stamp) end
+          if not firstPlayed or stamp<firstPlayed then firstPlayed=math.floor(stamp) end
         end
       end
     end
   end
-  return math.floor(minutes),lastPlayed
+  return math.floor(minutes),lastPlayed,firstPlayed
 end
 
 -- BEGIN FRONTEND

@@ -18,7 +18,7 @@ The plugin reads achievement progress from local files, syncs progress from Retr
 - **View Epic Games and GOG achievements** alongside your other games in Steam.
 - **Get Steam notifications** for new achievements from local files, RetroAchievements, Epic Games and GOG.
 - **Track achievements by hand** when automatic tracking is unavailable.
-- **Keep your playtime** from Epic and GOG or edit your hours and last played date for any shortcut.
+- **Keep your playtime** from Epic and GOG or edit your hours and last played date for any shortcut (editing requires Python).
 - **Import games from your PC** and fill in missing covers, backgrounds, logos and game details.
 - **Edit game details** such as the title, description, developer, publisher and release date.
 - **See who plays a linked game** and browse Steam news, community posts and controller support details.
@@ -121,7 +121,7 @@ For supported Epic and GOG games, open the game's properties and turn on **Enabl
 
 **Can I bring over hours I played before adding a shortcut?**
 
-Yes. Open **Playtime** in the game's properties to set your total time, time played in the last two weeks and last played date.
+Yes. Open **Game Time** in the game's properties and select **Edit Play Times** to set your total time, time played in the last two weeks and last played date. This requires [Python](https://www.python.org/downloads/) with its launcher and `.pyw` file association. Saving closes Steam and opens it again.
 
 **Can I resume a download after restarting Steam?**
 
@@ -174,7 +174,7 @@ While a shortcut is running, the plugin checks for new unlocks and uses Steam's 
 
 ### Playtime
 
-Opening an Epic or GOG game page triggers a playtime check. The plugin reads Epic's playtime totals or GOG session data and keeps the higher of the store total and the time already recorded in Steam. It also imports a more recent last played date. Manual changes to total time, recent time and last played date are saved in the Steam account's local configuration.
+Opening an Epic or GOG game page triggers a playtime check. The plugin reads Epic's playtime totals or GOG session data and keeps the higher of the store total and the time already recorded in Steam. It also imports a more recent last played date. Manual changes to total time, recent time and last played date are made in a separate editor window, which closes Steam, saves them to the account's `localconfig.vdf` (keeping a `.phalk-backup` copy) and restarts Steam. The changes remain if you uninstall the plugin.
 
 ### Game matching, artwork and community content
 

@@ -22,16 +22,16 @@ async function run(desktop=false){
     initial.BHasObservables=()=>false;
     maps.set(initial.appid,initial);
   }
-  let now=100000,reads=0,fail=false,report=0;
+  let now=100000,reads=0,fail=false,report=0,diskPlaytime=JSON.stringify({'-917467925':[502,256,0]});
   const clock=class extends Date{static now(){return now}};
   const ctx={window:win,console,Date:clock,document:{querySelectorAll:()=>[]},setTimeout:(f,ms)=>(timers.push({f,ms}),timers.length),clearTimeout(){},queueMicrotask,localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)},Millennium:{callServerMethod:async(p,m,args)=>{
     if(m==='GetSteamLinks')return {links:{}};
-    if(m==='ReadPlaytimes'){assert.equal(args.account,'42');reads++;return fail?'null':JSON.stringify({'-917467925':[502,256]});}
+    if(m==='ReadPlaytimes'){assert.equal(args.account,'42');reads++;return fail?'null':diskPlaytime;}
     return {};
   }}};
   await require('./frontend-test-helper.cjs').runFrontend(code,ctx);
   const tick=()=>timers.filter(t=>t.f.name==='refreshPlaytime').at(-1);
-  assert(timers.some(t=>t.f.name==='syncControllers'&&t.ms===0),'Controller compatibility starts immediately');
+  assert(!timers.some(t=>t.f.name==='syncControllers'),'No startup controller scan');
   assert.equal(tick().ms,0,'Disk read starts at plugin startup');
   await tick().f();assert.equal(reads,1,'Disk is read before any game is loaded');assert.equal(tick().ms,100);
   if(desktop){
@@ -50,7 +50,7 @@ async function run(desktop=false){
   }
   const beforeController=timers.filter(t=>t.f.name==='syncControllers').length;
   const app=new App();maps.set(app.appid,app);
-  assert(timers.filter(t=>t.f.name==='syncControllers').length>beforeController,'New apps schedule controller synchronization immediately');
+  assert.equal(timers.filter(t=>t.f.name==='syncControllers').length,beforeController,'New apps do not schedule a controller scan');
   assert.equal(app.minutes_playtime_forever,502,'Late arrival is hydrated before insertion');assert.equal(app.minutes_playtime_last_two_weeks,256);
   app.minutes_playtime_forever=0;app.minutes_playtime_last_two_weeks=0;app.SetLastTimePlayed();assert.equal(app.timeWhenSet,502,'Native refresh keeps saved time before updating last played');
   maps.data_=new Map([[app.appid,{reportChanged:()=>report++}]]);

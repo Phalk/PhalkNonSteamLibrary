@@ -5,13 +5,38 @@ import tempfile
 from lupa import luajit21
 
 root = pathlib.Path(tempfile.mkdtemp(prefix='phalk-backend-test-'))
+legendary_home = root / 'legendary-home'
+metadata_dir = legendary_home / '.config' / 'legendary' / 'metadata'
+metadata_dir.mkdir(parents=True)
+(metadata_dir / 'Game.Name.json').write_text(json.dumps({'namespace': 'sandbox'}))
+os.environ['USERPROFILE'] = str(legendary_home)
 other_plugin = root / 'millennium' / 'config' / 'other-plugin'
 other_plugin.mkdir(parents=True)
 (other_plugin / 'steam_store.json').write_text(json.dumps({'mappings': {'3000000000': {'steam_appid': 2499860, 'name': 'Game'}}}))
 (other_plugin / 'library_metadata.json').write_text(json.dumps({'3000000002': {'title': 'Custom', 'description': 'Description', 'developers': ['Dev']}}))
 config = root / 'userdata' / '42' / 'config'
 config.mkdir(parents=True)
-(config / 'localconfig.vdf').write_text('"-1294967296" { "Playtime" "100" "Playtime2wks" "25" }')
+(config / 'localconfig.vdf').write_text('''"UserLocalConfigStore"
+{
+    "Software"
+    {
+        "Valve"
+        {
+            "Steam"
+            {
+                "apps"
+                {
+                    "-1294967296"
+                    {
+                        "Playtime"        "100"
+                        "Playtime2wks"    "25"
+                    }
+                }
+            }
+        }
+    }
+}
+''')
 lua = luajit21.LuaRuntime(encoding=None, unpack_returned_tuples=True)
 
 def to_lua(value):
@@ -129,6 +154,8 @@ assert(result.shortcuts.epic.GameName==3000000000)
 assert(result.shortcuts.gog['123']==3000000001 and not result.shortcuts.gog.other)
 local icons=require('json').decode(GetStoreShortcutIcons('42'))
 assert(icons['3000000000']=='epic' and not icons['3000000001'], 'Only shortcuts without a custom icon are eligible: '..tostring(icons['3000000000'])..' / '..tostring(icons['3000000001']))
+local providers=require('json').decode(GetStoreShortcutProviders('42'))
+assert(providers['3000000000']=='epic' and providers['3000000001']=='gog','Store routing is detected independently from custom icon state')
 local paths=require('json').decode(GetStoreShortcutIconPaths())
 assert(paths.epic:match('epic%-games%.png$') and paths.gog:match('gog%.png$'))
 shortcuts.parse=function() return {{appid=3000000000,exe='C:/Windows/conhost.exe',icon=paths.epic,
@@ -149,18 +176,39 @@ local games={
     launch_options='--headless "C:/Windows/powershell.exe" -File "D:/Games/GOG-launch.ps1" launch "12345"'}
 }
 shortcuts.parse=function()return games end
-assert(storage.writeJson(storage.accountPath('97','epic.json'),{accessToken='token',accountId='epic-user',accessExpires=os.time()+600}))
-assert(storage.writeJson(storage.accountPath('97','gog.json'),{accessToken='token',userId='gog-user',accessExpires=os.time()+600}))
+assert(storage.writeJson(storage.accountPath('97','epic.json'),{accessToken='token',refreshToken='refresh',refreshExpires=os.time()+3600,accountId='epic-user',accessExpires=os.time()+600}))
+assert(storage.writeJson(storage.accountPath('97','gog.json'),{accessToken='token',refreshToken='refresh',refreshExpires=os.time()+3600,userId='gog-user',accessExpires=os.time()+600}))
 package.loaded.http={request=function(url,opts)
   local body
   if url:find('library/api/public/items',1,true) then
     assert(opts.headers['Epic-Account-ID']=='epic-user')
-    body='{"records":[{"namespace":"sandbox","metadata":{"app_name":"Game.Name"}}]}'
+    body='{"records":[{"namespace":"sandbox","acquisitionDate":"2023-03-04T00:00:00Z","metadata":{"app_name":"Game.Name"}}]}'
+  elseif url:find('account/settings/orders/data',1,true) then
+    assert(opts.headers.Authorization=='Bearer token')
+    if url:find('page=12',1,true) then
+      body='{"totalPages":14,"orders":[{"date":1710000000,"status":"purchase","products":[{"id":987}]}]}'
+    elseif url:find('page=13',1,true) then
+      body='{"totalPages":14,"orders":[{"date":1690000000,"status":"purchase","products":[{"id":12345}]}]}'
+    elseif url:find('page=1',1,true) then
+      body='{"totalPages":3,"orders":[{"date":1710000000,"status":"purchase","products":[{"id":12345,"isRefunded":true},{"id":987}]}]}'
+    elseif url:find('page=2',1,true) then
+      body='{"totalPages":3,"orders":[{"date":1700000000,"status":"purchase","products":[{"id":12345}]}]}'
+    else error('Unexpected order page') end
+  elseif url:find('account/gameDetails/12345.json',1,true) then
+    body='{"purchaseDate":"2024-07-01T00:00:00Z"}'
+  elseif url:find('gameplay.gog.com/games/12345',1,true) then
+    body='{"time_sum":40,"sessions":[{"started_at":1710000000},{"started_at":1700000000}]}'
+  elseif url:find('getFilteredProducts',1,true) then
+    body='{"products":[{"id":12345,"title":"Cave Story","slug":"cave_story"}],"totalPages":1}'
+  elseif url:find('api.gog.com/products/12345',1,true) then
+    body='{"slug":"cave_story"}'
   elseif url:find('graphql',1,true) then
     local req=require('json').decode(opts.data)
-    if req.variables.SandboxId=='sandbox' then
+    if req.query and req.query:find('catalogNs(namespace: "sandbox")',1,true) then
+      body='{"data":{"Catalog":{"game":{"mappings":[{"pageSlug":"cave-story-plus","pageType":"productHome"}]}}}}'
+    elseif req.variables and req.variables.SandboxId=='sandbox' then
       body='{"data":{"Achievement":{"productAchievementsRecordBySandbox":{"productId":"prod","achievements":[{"achievement":{"name":"WIN","unlockedDisplayName":"Won"}}]}}}}'
-    elseif req.variables.ProductId=='prod' then
+    elseif req.variables and req.variables.ProductId=='prod' then
       body='{"data":{"PlayerProfile":{"playerProfile":{"productAchievements":{"data":{"playerAchievements":[{"playerAchievement":{"achievementName":"WIN","unlocked":true,"unlockDate":"2026-01-01T00:00:00Z"}}]}}}}}}'
     end
   elseif url:find('products/12345/',1,true) then body='{"client_id":"321"}'
@@ -176,6 +224,37 @@ local missing=require('json').decode(DiscoverAchievementSources('{"account":"98"
 assert(missing.selected=='' and not storage.readJson(storage.accountPath('98','achievement-sources.json')))
 local found=require('json').decode(DiscoverAchievementSources('{"account":"97","appid":"3000000010","language":"english"}'))
 assert(found.selected=='epic' and found.sources[1].row.unlocks.WIN)
+local gogLibrary=require('json').decode(GOGRPC('{"account":"97","action":"library"}'))
+assert(gogLibrary.games[1] and gogLibrary.games[1].store_url=='https://www.gog.com/en/game/cave_story', require('json').encode(gogLibrary))
+local gogStore=require('json').decode(GOGRPC('{"account":"97","action":"store-url","app_name":"12345"}'))
+assert(gogStore.store_url=='https://www.gog.com/en/game/cave_story')
+local epicStore=require('json').decode(EpicGamesRPC('{"account":"97","action":"store-url","app_name":"Game.Name"}'))
+assert(epicStore.store_url=='https://store.epicgames.com/p/cave-story-plus',require('json').encode(epicStore))
+local json=require('json')
+local direct=json.decode(EpicGamesRPC('{"account":"97","action":"acquisition","app_name":"Game.Name"}'))
+assert(direct.added=='2023-03-04T00:00:00Z',json.encode(direct))
+local epicTime=json.decode(GetGameTime('{"account":"97","appid":3000000010}'))
+assert(epicTime.storeAdded=='2023-03-04T00:00:00Z',json.encode(epicTime))
+local gogTime=json.decode(GetGameTime('{"account":"97","appid":3000000011}'))
+assert(gogTime.nextPage==2 and not gogTime.storeAdded,json.encode(gogTime))
+gogTime=json.decode(GetGameTime('{"account":"97","appid":3000000011,"page":2}'))
+assert(gogTime.storeAdded==1700000000 and not gogTime.nextPage,json.encode(gogTime))
+local later=json.decode(GetGameTime('{"account":"97","appid":3000000011,"page":12}'))
+assert(later.nextPage==13)
+later=json.decode(GetGameTime('{"account":"97","appid":3000000011,"page":13}'))
+assert(later.storeAdded==1690000000 and not later.nextPage)
+local session=json.decode(GetExternalPlaytime('{"account":"97","appid":3000000011}'))
+assert(session.first_played==1700000000 and session.last_played==1710000000,json.encode(session))
+local timeRequest={account='97',appid=3000000011,value={added=1700000000,first=1710000000,hideAdded=true,hideFirst=false,firstEdited=true}}
+assert(json.decode(SaveGameTime(json.encode(timeRequest))).saved.hideAdded)
+timeRequest.initial=true
+timeRequest.value.added=1710000001
+assert(json.decode(SaveGameTime(json.encode(timeRequest))).saved.added==1700000000)
+assert(json.decode(GetGameTime('{"account":"97","appid":3000000011}')).saved.first==1710000000)
+assert(json.decode(GetGameTime('{"account":"98","appid":3000000011}')).new)
+assert(json.decode(GetGameTime('{"account":"97","appid":123}')).error)
+timeRequest.value.first=-1
+assert(json.decode(SaveGameTime(json.encode(timeRequest))).error)
 shortcuts.parse=parse
 package.loaded.http=http
 """)
@@ -302,6 +381,21 @@ try:
     assert native_playtime() == {
         'minutes': 200, 'recent': 50, 'last_played': 1700000000
     }
+    persisted = playtime_path.read_text()
+    apps_at = persisted.lower().find('"apps"')
+    entry_at = persisted.find('"-1294967296"')
+    assert apps_at >= 0 and entry_at > apps_at, 'Playtime was written under Steam Software/Valve/Steam/apps'
+
+    # A missing shortcut entry is inserted inside Steam's apps block and is
+    # visible after rereading localconfig.vdf from disk.
+    assert parse(g.SavePlaytimeOverride(playtime_request(
+        appid=3000000001, minutes=40, recent=4, last_played=1700000200)))['ok']
+    assert parse(g.GetPlaytimeOverride(b'42', 3000000001)) == {
+        'minutes': 40, 'recent': 4, 'last_played': 1700000200
+    }
+    persisted = playtime_path.read_text()
+    assert persisted.lower().find('"apps"') < persisted.find('"-1294967295"')
+    assert parse(g.ReadPlaytimes(b'42'))['-1294967295'] == [40, 4, 1700000200]
 
     # External imports must never reduce existing playtime.
     assert parse(g.SavePlaytimeOverride(playtime_request(
@@ -719,7 +813,7 @@ assert not links, 'External mappings and metadata must be ignored'
 updated = parse(g.SetSteamLink(json.dumps({'appid': 3000000002, 'overrides': {'name': 'Edited'}}).encode()))
 assert updated['links']['3000000002']['overrides']['name'] == 'Edited'
 assert parse(g.GetEpicSettings(b'42'))['connected'] is False
-assert parse(g.ReadPlaytimes(b'42'))['-1294967296'] == [100, 25]
+assert parse(g.ReadPlaytimes(b'42'))['-1294967296'] == [100, 25, 0]
 assert parse(g.SearchSteamGames(b'Game'))['items'][0]['appid'] == 2499860
 assert parse(g.SteamGameDetails(b'2499860'))['developers'] == ['Dev']
 auto = parse(g.SetAutomaticSteamLink(json.dumps({'appid': 3000000003, 'steam_appid': 123, 'name': 'Auto'}).encode()))
@@ -729,6 +823,12 @@ assert auto['links']['3000000002']['overrides']['name'] == 'Edited'
 assert auto['links']['3000000002']['steam_appid'] == 123
 auto = parse(g.SetAutomaticSteamLink(json.dumps({'appid': 3000000002, 'steam_appid': 999, 'name': 'Other'}).encode()))
 assert auto['links']['3000000002']['steam_appid'] == 123
+store_url = parse(g.SetStoreShortcutURL(json.dumps({'appid': 3000000002, 'provider': 'gog', 'url': 'https://www.gog.com/en/game/cave_story'}).encode()))
+assert store_url['ok'] and store_url['store_url'] == 'https://www.gog.com/en/game/cave_story'
+updated = parse(g.SetSteamLink(json.dumps({'appid': 3000000002, 'steam_appid': 123, 'overrides': {'name': 'Edited again'}}).encode()))
+assert updated['links']['3000000002']['store_url'] == 'https://www.gog.com/en/game/cave_story'
+assert updated['links']['3000000002']['store_provider'] == 'gog'
+assert parse(g.SetStoreShortcutURL(json.dumps({'appid': 3000000002, 'provider': 'gog', 'url': 'https://evil.example/game'}).encode())).get('error')
 links_file = storage_root / 'data' / 'links.json'
 links_file.write_text('{broken')
 assert parse(g.SetSteamLink(json.dumps({'appid': 3000000002, 'overrides': {'name': 'Unsafe overwrite'}}).encode())).get('error')

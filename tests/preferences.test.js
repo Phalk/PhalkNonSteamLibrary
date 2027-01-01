@@ -37,7 +37,7 @@ const ctx={
 
 vm.runInNewContext(source.slice(start,end)+`
 this.api={
-  loadPreferences,preferenceValue,savePreference,invisibleKey,
+  loadPreferences,preferenceValue,savePreference,invisibleKey,shortcutPrivacyType,
   reset:()=>{preferenceState=undefined}
 };`,ctx);
 
@@ -98,6 +98,38 @@ this.api={
   assert.equal(api.preferenceValue('43','autoLink',false),true);
   assert.equal(api.preferenceValue('42','autoLink',true),undefined);
 
+  const effects=[];
+  const React={
+    useState:()=>[0,()=>{}],
+    useEffect:fn=>effects.push(fn),
+    createElement:(type,props,...children)=>({type,props,children}),
+    cloneElement:(element,props,label)=>({...element,props:{...element.props,...props},label})
+  };
+  Object.assign(ctx,{window:{SP_REACT:React},stopInvisibleLaunch:()=>{},barText:(_,fallback)=>fallback});
+  const shortcut={appid:3000000001};
+  let steamCalls=0;
+  function nativeMenu(){
+    // MarkAsPrivate_NoShortcuts UnmarkAsPrivate
+    return {type:'item',props:{onSelected:()=>steamCalls++}};
+  }
+  function nativeBadge(){
+    // GameAction_ThisAppIsPrivate D94126
+    return null;
+  }
+  const menuProps={rgApps:[shortcut]},badgeProps={overview:shortcut};
+  const menu=api.shortcutPrivacyType(nativeMenu,menuProps);
+  const badge=api.shortcutPrivacyType(nativeBadge,badgeProps);
+  assert.equal(api.shortcutPrivacyType(nativeMenu,{rgApps:[{appid:123}]}),nativeMenu);
+  assert.equal(menu(menuProps).label,'Mark as Private');
+  assert.equal(badge(badgeProps),null);
+  await menu(menuProps).props.onSelected();
+  assert.equal(api.preferenceValue('43',key,false),true);
+  assert.equal(menu(menuProps).label,'Unmark as Private');
+  assert.equal(badge(badgeProps).props.className,'vVf8-FxYAQQ-');
+  await menu(menuProps).props.onSelected();
+  assert.equal(api.preferenceValue('43',key,true),false);
+  assert.equal(badge(badgeProps),null);
+  assert.equal(steamCalls,0);
   ctx.stopped=true;
   await assert.rejects(api.savePreference('43',key,true));
 

@@ -59,7 +59,10 @@ local function listGOG(account)
       local id = tostring(product.id)
       local hidden = product.isHidden == true
       if validAccount(id) and not seen[id] and not product.isDlc and (not hidden or settings.importHiddenGames == true) then
-        games[#games+1] = { app_name = id, title = product.title or id, hidden = hidden,
+        local slug=type(product.slug)=='string' and product.slug or type(product.urlSlug)=='string' and product.urlSlug or nil
+        local storeUrl=type(product.url)=='string' and product.url:match('^https://www%.gog%.com/en/game/[%w_%-]+$') and product.url
+          or slug and 'https://www.gog.com/en/game/'..slug
+        games[#games+1] = { app_name = id, title = product.title or id, store_url=storeUrl, added=shared.acquisitionDate(product), hidden = hidden,
           hideInSteam = hidden and settings.keepHiddenInSteam ~= false }
         seen[id] = true
       end
@@ -762,7 +765,56 @@ function store.afterStart(requestValue)
 end
 
 local function storeAction(account, action, requestValue)
-  if action == 'size' then
+  if action == 'acquisition' then
+    local id=tostring(requestValue.app_name or '')
+    if not validAccount(id) then return {} end
+    local user=GOGLibraryCredentials(account)
+    if not user then return {} end
+    local page=tonumber(requestValue.page or 1)
+    if not page or page%1~=0 or page<1 or page==math.huge then return {} end
+    local url='https://embed.gog.com/account/settings/orders/data?'..
+      'canceled=0&completed=1&in_progress=0&not_redeemed=0&pending=0&redeemed=1&page='..page
+    local response,data=request('GET',url,nil,{
+      Authorization='Bearer '..user.accessToken,Accept='application/json'
+    },5)
+    if not response or tonumber(response.status)~=200 or type(data)~='table'
+        or type(data.orders)~='table' then return {} end
+    for _,order in ipairs(data.orders) do
+      local stamp=tonumber(order.date)
+      if order.status=='purchase' and stamp and stamp>0 and stamp<=os.time() and type(order.products)=='table' then
+        for _,product in ipairs(order.products) do
+          if tostring(product.id)==id and not product.isRefunded then
+            return {added=math.floor(stamp)}
+          end
+        end
+      end
+    end
+    local total=tonumber(data.totalPages)
+    if #data.orders>0 and total and total%1==0 and page<total then
+      return {nextPage=page+1}
+    end
+    return {}
+  elseif action == 'store-url' then
+    local id=tostring(requestValue.app_name or '')
+    if not validAccount(id) then return {} end
+    local user=GOGLibraryCredentials(account)
+    local candidates={}
+    local response,product=request('GET','https://api.gog.com/products/'..id,nil,{Accept='application/json'})
+    if response and tonumber(response.status)==200 and type(product)=='table' then candidates[#candidates+1]=product end
+    if user then
+      local detailsResponse,details=request('GET','https://embed.gog.com/account/gameDetails/'..id..'.json',nil,{
+        Authorization='Bearer '..user.accessToken,Accept='application/json'
+      })
+      if detailsResponse and tonumber(detailsResponse.status)==200 and type(details)=='table' then candidates[#candidates+1]=details end
+    end
+    for _,candidate in ipairs(candidates) do
+      local url=candidate.url or candidate.storeUrl
+      if type(url)=='string' and url:match('^https://www%.gog%.com/en/game/[%w_%-]+$') then return {store_url=url} end
+      local slug=candidate.slug or candidate.urlSlug
+      if type(slug)=='string' and slug:match('^[%w_%-]+$') then return {store_url='https://www.gog.com/en/game/'..slug} end
+    end
+    return {}
+  elseif action == 'size' then
     local name = requestValue.app_name
     if not validAccount(name) or not fs.is_file(gogdlPath) or not fs.is_file(authPath) then return {bytes=0} end
     return querySize(account, name, gogdlPath, infoArgs(name))

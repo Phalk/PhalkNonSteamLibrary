@@ -792,7 +792,7 @@ end
 
 -- BEGIN FRONTEND
 local frontend = [==========[
-function startGameMusic() {
+function startGameMusic(ready) {
   if (typeof setInterval !== 'function') return;
 const PluginEntryPointMain = () => ({default: function start() {
   window.PhalkGameMusic?.onDismount?.();
@@ -1212,7 +1212,8 @@ const PluginEntryPointMain = () => ({default: function start() {
       if (selected && Date.now() >= nextPoll) { nextPoll = Date.now() + 2000; sync(); }
     } catch (e) { console.warn('[PhalkGameMusic]', e); }
   }
-  readSettings().then(value => { options = {...options, ...value}; }).catch(e => console.warn('[PhalkGameMusic] Settings:', e)).finally(() => { settingsLoaded = true; tick(); });
+  const initialSettings=ready?ready.then(()=>closed?{}:readSettings()):readSettings();
+  initialSettings.then(value => { options = {...options, ...value}; }).catch(e => console.warn('[PhalkGameMusic] Settings:', e)).finally(() => { settingsLoaded = true; tick(); });
   interval = setInterval(tick, 500); jobsTimer = setInterval(() => { updateOverlay(); if ((!window.SteamUIStore || (window.SteamUIStore.MainInstanceUIMode !== 4 && !(window.SteamUIStore.MainInstanceUIMode === 7 && options.playOnDesktop))) && Date.now() >= nextBackgroundJobs) { nextBackgroundJobs = Date.now() + 3000; request('jobs', '0').catch(() => {}); } }, 800); tick(); updateOverlay();
   window.PhalkGameMusic = {SettingsPanel, readSettings, saveSettings, toolRequest, games, replaceMusic, trackInfo, playPreview, stopPreview,
     async removeTrack(id){stopPreview();if(selected===String(id))stop(true);return (await request('remove-track',id)).json();},
