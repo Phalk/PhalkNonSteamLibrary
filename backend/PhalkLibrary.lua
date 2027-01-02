@@ -7423,7 +7423,9 @@ const PluginEntryPointMain = () => ({default: function start() {
   function randomGameMenuProps(props){
     const children=props?.children;
     if(window.SteamUIStore?.MainInstanceUIMode!==4||!props?.label||!Array.isArray(children))return props;
-    if(!children.some(child=>child?.props?.rgApps?.length===1))return props;
+    // The root menu has two action groups for the same game. Manage has only one.
+    const groups=children.filter(child=>child?.props?.rgApps?.length===1);
+    if(groups.length<2||groups[0].props.rgApps[0].appid!==groups[1].props.rgApps[0].appid)return props;
     const key='phalk-random-game';
     if(children.some(child=>child?.key===key))return props;
     const index=children[0]?1:0;

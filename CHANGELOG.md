@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.5.1.1
+* Fixed Random Game on Big Picture appearing on more places than intended.
+
 ## 0.5.1
 
 * **Pick Random Game:** Opens a random visible game from your library, including non-Steam games. On desktop, find it under **Games** below **View Games Library**. In Big Picture, it appears below **Play** in the game menu, or at the top when you are already on the game's page.
