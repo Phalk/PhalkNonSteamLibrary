@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+* **Pick Random Game:** Opens a random visible game from your library, including non-Steam games. On desktop, find it under **Games** below **View Games Library**. In Big Picture, it appears below **Play** in the game menu, or at the top when you are already on the game's page.
+* **Game properties:** Big Picture now shows the plugin's tabs directly in **Properties**. Removed the separate **Phalk Non-Steam Library Properties** menu entry.
+* **Linked games:** **Added to library** and **First played** now use the linked Steam AppID to display the game name, fixing empty date headings when Steam filters out the shortcut ID. Dates remain associated with the shortcut.
+
 ## 0.5.0
 
 ### Storage, Migration & Backend Architecture

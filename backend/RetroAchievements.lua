@@ -299,15 +299,14 @@ local frontend = [==========[
       finally{setSaving(false);}
     }
     const ui=useSettingsUI();
-    return ui.section('RetroAchievements',
-      ui.status('Status: '+(configured?'Connected':'Not Connected'),{style:{color:configured?'#65c466':'#e06c75'}}),
-      ui.status('These credentials are used by this plugin to load and update your RetroAchievements progress.'),
-      ui.status('Use your RetroAchievements username and Web API key. The key is available in your account API settings.'),
+    return ui.section('RetroAchievements Account',
+      ui.accountInfo('Connect your RetroAchievements account to sync achievement progress.',configured,
+        'Enter your username and Web API key from your account API settings.'),
       ui.button('Open RetroAchievements API settings',{onClick:()=>{try{window.open('https://retroachievements.org/settings?tab=applications','_blank','noopener');}catch{setStatus('Could not open RetroAchievements settings.');}}}),
       ui.text('Username',username,setUsername),
       ui.text('Web API key',key,setKey,{type:'password',autoComplete:'off',placeholder:configured?'Saved API key':'Enter your Web API key'}),
       h('div',{style:formStyles.actions},ui.button('Save',{primary:true,disabled:!user||saving,onClick:()=>save()}),configured?ui.button('Disable',{disabled:saving,onClick:()=>save(true)}):null),
-      ui.status(status,{role:'status'}));
+      status?ui.status(status,{role:'status'}):null);
   }
 ]==========]
 -- END FRONTEND

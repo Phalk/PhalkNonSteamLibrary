@@ -62,7 +62,7 @@ function Sync-CloudSaves([string]$direction='auto'){
   switch($direction){
     'upload' {$syncArgs+='--force-upload'}
     'download' {$syncArgs+='--force-download'}
-    'check' {$syncArgs+=@('--skip-upload','--skip-download')}
+    'check' {$syncArgs=@('--debug')+$syncArgs+@('--skip-upload','--skip-download')}
     'prelaunch' {$syncArgs+='--skip-upload'}
     'postgame' {$syncArgs+='--skip-download'}
   }
@@ -81,7 +81,18 @@ function Sync-CloudSaves([string]$direction='auto'){
   }
   $script:cloudSavePaths=@($path)
   if($direction -eq 'check'){
-    $details.localFiles=@(Get-LocalFiles $path).Count
+    $files=@(Get-LocalFiles $path)
+    $details.localFiles=$files.Count
+    if($files.Count){
+      $latest=$files | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+      $details.localModified=[DateTimeOffset]::new($latest.LastWriteTimeUtc).ToUnixTimeMilliseconds()
+    }
+    # Legendary only prints the remote timestamp for matching saves in debug mode.
+    if($text -match '(?:Remote|Cloud) save date:\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})'){
+      $stamp=$Matches[1]
+      $remote=[DateTimeOffset]::ParseExact($stamp,'yyyy-MM-dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal)
+      $details.cloudModified=$remote.ToUnixTimeMilliseconds()
+    }
     if($text -match 'Got (\d+) remote save game'){$details.remoteSaveGames=[int]$Matches[1]}
     $details.inSync=($text -match 'up to date, skipping|No cloud or local savegame found')
     $message='Cloud status refreshed.'

@@ -372,8 +372,18 @@ function Sync-CloudSaves([string]$direction='auto'){
       if($item.action -eq 'upload' -and $item.local){$uploads+=,$item}
     }
     if($direction -eq 'check'){
-      $details.localFiles=@($items.Values | Where-Object {$_.local}).Count
-      $details.cloudFiles=@($items.Values | Where-Object {$_.remoteTime}).Count
+      $local=@($items.Values | Where-Object {$_.local})
+      $remote=@($items.Values | Where-Object {$_.remoteTime})
+      $details.localFiles=$local.Count
+      $details.cloudFiles=$remote.Count
+      if($local.Count){
+        $latest=$local | ForEach-Object {$_.local.LastWriteTimeUtc} | Sort-Object -Descending | Select-Object -First 1
+        $details.localModified=[DateTimeOffset]::new($latest).ToUnixTimeMilliseconds()
+      }
+      if($remote.Count){
+        $latest=$remote | ForEach-Object {$_.remoteTime} | Sort-Object -Descending | Select-Object -First 1
+        $details.cloudModified=[DateTimeOffset]::new($latest).ToUnixTimeMilliseconds()
+      }
       $details.inSync=!$downloads.Count -and !$uploads.Count
       $details.outOfSync=!$details.inSync
       Set-CloudStatus 'done' 'Cloud status refreshed.' $details

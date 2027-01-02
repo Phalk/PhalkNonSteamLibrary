@@ -388,6 +388,11 @@ local frontend = [==========[
     const details=status?.details;
     const providerName=cloudProvider(appid)===window.PhalkGOG?'GOG':'Epic';
     const statusText=status?.message|| (status?.state==='none'?'Select Refresh Cloud Status to check saves.':'Checking saves...');
+    const saveDate=(timestamp,count)=>{
+      if(count===0)return 'No saves found';
+      const date=new Date(Number(timestamp));
+      return timestamp!=null&&Number.isFinite(date.getTime())?date.toLocaleString():'Date unavailable';
+    };
     const confirmText=confirm==='upload'?'This will upload the local save files and may replace the copies in the store cloud.':
       confirm==='download'?'This will download the cloud save files and may replace local copies. A local backup is saved before downloading.':'';
     return h('div',{style:formStyles.page},
@@ -397,7 +402,9 @@ local frontend = [==========[
         cloudEnabled===true&&details?h('div',{style:{display:'grid',gap:'4px'}},
           Number.isFinite(Number(details.localFiles))&&details.localFiles!==undefined?ui.status('Files on this PC: '+Number(details.localFiles)):null,
           Number.isFinite(Number(details.cloudFiles))&&details.cloudFiles!==undefined?ui.status('Files in '+providerName+' cloud: '+Number(details.cloudFiles)):null,
-          details.remoteSaveGames!==undefined?ui.status('Epic cloud save sets: '+details.remoteSaveGames):null):null,
+          details.remoteSaveGames!==undefined?ui.status('Epic cloud save sets: '+details.remoteSaveGames):null,
+          details.direction==='check'&&status.state==='done'?ui.status('Latest local save: '+saveDate(details.localModified,details.localFiles)):null,
+          details.direction==='check'&&status.state==='done'?ui.status('Latest cloud save: '+saveDate(details.cloudModified,details.cloudFiles??details.remoteSaveGames)):null):null,
         cloudEnabled===true&&status?.at?ui.status('Last status update: '+new Date(Number(status.at)).toLocaleString()):null,
         cloudEnabled===true&&status?.details?.error?ui.status(String(status.details.error),{role:'alert'}):null,
         h('div',{style:{display:'flex',gap:'10px',flexWrap:'wrap'}},
@@ -412,7 +419,7 @@ local frontend = [==========[
           h('div',{style:{display:'flex',gap:'10px',flexWrap:'wrap'}},
             ui.button(busy?'Working...':confirm==='upload'?'Confirm upload':'Confirm download',{primary:true,disabled:busy,onClick:()=>sync(confirm)}),
             ui.button('Cancel',{disabled:busy,onClick:()=>setConfirm('')}))):null,
-        ui.status('Refresh Cloud Status checks the current local and cloud save counts without changing save files. Automatic sync runs before and after the game.')));
+        ui.status('Refresh Cloud Status checks the local and cloud save counts and modification dates without changing save files. Automatic sync runs before and after the game.')));
   }
 
   function supportsCloudSavesApp(appid){

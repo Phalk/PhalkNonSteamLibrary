@@ -385,7 +385,12 @@ local frontend = [==========[
     }
     async function disconnect(){setBusy(true);try{await rpc('DisconnectEpic',{account});setConnected(false);setCode('');setStatus('Epic account disconnected.');window.PhalkNonSteamLibrary?.refresh?.();}catch(e){setStatus(e.message||'Could not disconnect Epic.');}finally{setBusy(false);}}
     const ui=useSettingsUI();
-    return ui.section('Epic Games',ui.status('Status: '+(connected?'Connected':'Not Connected'),{style:{color:connected?'#65c466':'#e06c75'}}),ui.status('These credentials are also used by the Epic Games module to manage your Epic library and run games through Legendary.'),ui.status('Sign in to Epic, then paste the JSON shown on the page. You can also paste only its authorizationCode value.'),ui.text('Epic JSON or authorizationCode',code,setCode,{autoComplete:'off',placeholder:'Paste the JSON or authorizationCode'}),h('div',{style:formStyles.actions},ui.button(connected?'Reconnect Epic':'Connect Epic',{primary:true,disabled:!account||busy,onClick:connect}),connected?ui.button('Disconnect',{disabled:busy,onClick:disconnect}):null),ui.status(status,{role:'status','aria-live':'polite'}));
+    return ui.section('Epic Games Account',
+      ui.accountInfo('Connect your Epic Games account to sync achievements and manage your game library.',connected,
+        'Sign in to Epic Games and paste the JSON response or just the authorizationCode value.'),
+      ui.text('Epic JSON or authorizationCode',code,setCode,{autoComplete:'off',placeholder:'Paste JSON or code'}),
+      h('div',{style:formStyles.actions},ui.button(connected?'Reconnect Epic':'Connect Epic',{primary:true,disabled:!account||busy,onClick:connect}),connected?ui.button('Disconnect',{disabled:busy,onClick:disconnect}):null),
+      status?ui.status(status,{role:'status','aria-live':'polite'}):null);
   }
 ]==========]
 -- END FRONTEND

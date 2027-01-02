@@ -3348,7 +3348,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     });
   }
   function customArtworkMask(overview) {
-    // Steam stores JPG slots in bits 0â€“3 and PNG slots in bits 4â€“7.
+    // Steam stores JPG slots in bits 0\u20133 and PNG slots in bits 4\u20137.
     const flags = Number(overview?.custom_images_found);
     return (flags | (flags >>> 4)) & 15;
   }
@@ -3750,7 +3750,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     // Strip â„¢ before NFKC turns it into the letters TM.
     return String(name||'').replace(/[Â®â„¢Â©â„ ]/gu,'').normalize('NFKC')
       .replace(/\(\s*(?:r|tm|c|sm)\s*\)|\bTM\b/gi,'')
-      .replace(/['â€™â€˜Ê¼`Â´]/gu,'')
+      .replace(/['\u2019\u2018\u02bc`\xb4]/gu,'')
       .replace(/[\p{P}\p{Z}\s\u2212]+/gu,' ').trim();
   }
   // Shorter queries only find candidates. Automatic links must match the entire title.
@@ -4311,10 +4311,12 @@ const PluginEntryPointMain = () => ({default: function start() {
   const manualLinkSearches=new Set();
   const installSizeRetry=new Map();
   let installLanguage;
-  const languageReady=Promise.resolve().then(()=>window.SteamClient?.Settings?.GetCurrentLanguage?.())
+  const readSteamLanguage=()=>Promise.resolve().then(()=>window.SteamClient?.Settings?.GetCurrentLanguage?.())
     .then(value=>typeof value==='string'?value:value?.strShortName)
-    .catch(()=>undefined)
-    .then(value=>installLanguage=value?.toLowerCase()||'english');
+    .then(value=>value?.toLowerCase());
+  const languageReady=readSteamLanguage().catch(()=>undefined)
+    .then(value=>installLanguage=value||'english');
+  let activityLanguage;
   const languageKey=()=>installLanguage&&installLanguage!=='english'?installLanguage+'.':'';
   const installSizeKey=source=>installSizePrefix+source;
   function readInstallSize(native){
@@ -5072,6 +5074,8 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   function addGameTimeEvents(days,id,actor,value){
     if(!value||!actor)return;
+    // Steam checks store visibility before rendering the game name in both headlines.
+    const displayAppId=officialApp(id)||id;
     const user=actor.ConvertTo64BitString?.();
     for(const [day,events] of days){
       days.set(day,events.filter(event=>![3,30].includes(event.eEventType)||
@@ -5084,10 +5088,10 @@ const PluginEntryPointMain = () => ({default: function start() {
       date.setHours(0,0,0,0);
       const day=date.getTime()/1000;
       const event={
-        gameid:String(id),appid:id,unUniqueID:'phalk_time_'+id+'_'+field,
+        gameid:String(id),appid:displayAppId,unUniqueID:'phalk_time_'+id+'_'+field,
         rtEventTime:time,steamIDActor:actor,steamIDTarget:actor,eEventType:type,
         bIsGameActivity:false,commentThreads:[],activeThread:0,
-        GetAppIds:()=>[id],GetFilteredAppIds:()=>[id],
+        GetAppIds:()=>[id],GetFilteredAppIds:()=>[displayAppId],
         BIsValid:()=>true,BCanRender:()=>true,GetParentalFeature:()=>16,
         BSupportsCommentThreads:()=>false,BUserCanDelete:()=>false,
         GetActiveCommentThread:()=>null,GetCacheEntries:()=>[],LoadDetails:async()=>false
@@ -5170,7 +5174,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       const event={gameid:String(id),appid:id,unUniqueID:gid,announcementGID:gid,rtEventTime:time,eEventType:1002,steamIDActor:actor,preview,phalkIgdb:item,BCanRender:()=>true,BIsValid:()=>true,IsEventLoaded:()=>false,GetEvent:async()=>null,GetParentalFeature:()=>0,GetCacheEntries:()=>[],LoadDetails:async()=>false};
       days.set(key,[...list,event]);
     }
-    const signature=JSON.stringify([id,user,valid,events,base?.m_bNoMoreHistoryAvailable,[...days].map(([k,v])=>[k,v.map(e=>[e.unUniqueID,e.rtEventTime,e.eEventType,(e.achievements||e.m_rgAchievements||[]).map(a=>[a.strID,a.rtUnlocked,a.strName,a.strDescription,a.strImage,a.flAchieved])])])]);
+    const signature=JSON.stringify([id,user,activityLanguage,valid,events,base?.m_bNoMoreHistoryAvailable,[...days].map(([k,v])=>[k,v.map(e=>[e.unUniqueID,e.appid,e.rtEventTime,e.eEventType,(e.achievements||e.m_rgAchievements||[]).map(a=>[a.strID,a.rtUnlocked,a.strName,a.strDescription,a.strImage,a.flAchieved])])])]);
     const cached=localActivityCache.get(id);if(cached?.signature===signature&&cached.base===base&&cached.row===row&&cached.compiled===compiled)return cached.value;
     const map=new Map([...days].map(([k,e])=>[k,nativeActivityDay(k,e)])),ordered=[...map.values()].sort((a,b)=>b.dayBegin-a.dayBegin).filter(d=>d.BHasEvents());
     const value={m_unAppID:id,m_mapActivityByDay:map,m_AchievementMap:base?.m_AchievementMap||new Map(),m_rgCachedUserNewsEvents:[],m_rgCachedGameActivityEvents:[],m_bNoMoreHistoryAvailable:base?.m_bNoMoreHistoryAvailable??true,m_rtEarliestUserNewsTime:base?.earliest_user_news_time??4294967295,m_rtEarliestGameActivityTime:base?.earliest_game_activity_time??4294967295,m_rtLatestUserNewsTime:base?.latest_user_news_time??0,m_rtLatestGameActivityTime:base?.latest_game_activity_time??0,get earliest_user_news_time(){return this.m_rtEarliestUserNewsTime;},get earliest_game_activity_time(){return this.m_rtEarliestGameActivityTime;},get latest_user_news_time(){return this.m_rtLatestUserNewsTime;},get latest_game_activity_time(){return this.m_rtLatestGameActivityTime;},get appActivityByDay(){return ordered;},get lastAddedEventType(){return ordered[0]?.events[0]?.eEventType||0;},get lastAddedPartnerEvent(){return base?.lastAddedPartnerEvent||null;},BHasEvents(){return ordered.length>0;},GetActivityCache:()=>[],GetAchievementMapCache:()=>'[]',GetUserNewsCache:()=>[],GetGameActivityCache:()=>[],GetNewestActivityTime(){return ordered[0]?.GetLatestEventTime()||0;},GetOldestActivityTime(){return ordered.at(-1)?.GetEarliestEventTime()||4294967295;},LoadDetails:async()=>false,SortEvents(){for(const day of map.values())day.SortEvents();}};
@@ -5417,8 +5421,22 @@ const PluginEntryPointMain = () => ({default: function start() {
       restored.clear();
       localActivityCache.clear();
     };
+    // Keep saved timestamps independent of the language used to render the feed.
+    let languageRevision=0;
+    const refreshActivityLanguage=async()=>{
+      const revision=++languageRevision;
+      const language=await readSteamLanguage().catch(()=>undefined);
+      if(disposed||stopped||revision!==languageRevision||!language||language===activityLanguage)return;
+      activityLanguage=language;
+      for(const id of published.keys())if(id>=0x80000000)publishNativeActivity(id);
+    };
+    const registration=window.SteamClient?.Settings?.RegisterForSettingsChanges?.(refreshActivityLanguage);
+    languageReady.then(language=>{
+      if(!disposed&&!activityLanguage)activityLanguage=language;
+    });
     activityDispose=()=>{
       disposed=true;
+      registration?.unregister?.();
       localPostServiceDispose?.();
       publishNativeActivity=undefined;
       if(store.GetAppActivity===patched)store.GetAppActivity=old;
@@ -5974,11 +5992,19 @@ const PluginEntryPointMain = () => ({default: function start() {
     }).catch(()=>null).finally(()=>{nativeSettingsPending=null;});
     return nativeSettingsPending;
   }
+  function accountInfo(description,connected,instructions){
+    const style={...formStyles.status,lineHeight:1.4};
+    return window.SP_REACT.createElement('div',{style:{display:'grid',gap:'10px',minWidth:0}},
+      this.status('Status: '+(connected?'Connected':'Not Connected'),{style:{...style,color:connected?'#65c466':'#e06c75'}}),
+      this.status(description,{style}),
+      this.status(instructions,{style}));
+  }
   function createSettingsUI(React,controls={}){
     const h=React.createElement;
     const heading=(label,tag='h3')=>h(controls.heading||tag,controls.heading?null:{className:'DialogControlsSectionHeader'},label);
     return {
       heading,
+      accountInfo,
       section(label,...children){return controls.section?h(controls.section,{label,style:formStyles.section},...children):
         h('section',{className:'DialogSettingsSection DialogControlsSection',style:formStyles.section},heading(label),...children);},
       button(label,{primary=false,...props}={}){const Native=(primary&&controls.primary)||controls.button;
@@ -5996,15 +6022,44 @@ const PluginEntryPointMain = () => ({default: function start() {
       status(value,props={}){return h(controls.body||'p',{style:formStyles.status,...(!controls.body?{className:'DialogBodyText'}:{}),...props},value);}
     };
   }
+  function useStableSettingsWidth(){
+    const React=window.SP_REACT;
+    const panel=React.useRef(null);
+    React.useEffect(()=>{
+      const view=panel.current?.ownerDocument?.defaultView;
+      if(!view)return;
+      for(let node=panel.current;node;node=node.parentElement){
+        if(!['auto','scroll'].includes(view.getComputedStyle(node).overflowY))continue;
+        const previous=node.style.scrollbarGutter;
+        node.style.scrollbarGutter='stable';
+        return ()=>{node.style.scrollbarGutter=previous;};
+      }
+    },[]);
+    return panel;
+  }
   function settingsSection(label,open,children,onToggle){
-    const h=window.SP_REACT.createElement;
+    const React=window.SP_REACT,h=React.createElement;
     const expanded=window.SteamUIStore?.MainInstanceUIMode===4;
-    const props={className:'DialogSettingsSection DialogControlsSection',style:{...formStyles.section,padding:'12px 16px',borderRadius:'4px'}};
-    const header={className:'DialogControlsSectionHeader',style:{fontWeight:600}};
+    const props={className:'DialogSettingsSection DialogControlsSection',style:{...formStyles.section,padding:0,width:'100%',boxSizing:'border-box',gridTemplateColumns:'minmax(0,1fr)'}};
+    const header={className:'DialogControlsSectionHeader',style:{fontWeight:600,margin:0}};
     const content=Array.isArray(children)?children:[children];
     if(expanded)return h('section',props,h('div',header,label),...content);
-    return h('details',{...props,open,onToggle},
-      h('summary',{...header,style:{...header.style,cursor:'pointer',userSelect:'none'}},label),...content);
+    return h(CollapsibleSettingsSection,{label,open,onToggle,props,header},...content);
+  }
+  function CollapsibleSettingsSection({label,open,onToggle,props,header,children}){
+    const React=window.SP_REACT,h=React.createElement;
+    const [visible,setVisible]=React.useState(open);
+    const toggle=event=>{
+      setVisible(event.currentTarget.open);
+      onToggle?.(event);
+    };
+    return h('details',{...props,open:visible,onToggle:toggle},
+      h('summary',{...header,style:{...header.style,display:'flex',alignItems:'center',justifyContent:'space-between',
+        gap:'12px',padding:'8px 0',cursor:'pointer',userSelect:'none',listStyle:'none'}},
+        label,h('span',{'aria-hidden':true,style:{width:'8px',height:'8px',marginRight:'4px',
+          borderRight:'2px solid currentColor',borderBottom:'2px solid currentColor',opacity:0.8,
+          transform:visible?'rotate(225deg)':'rotate(45deg)'}})),
+      children);
   }
   function useSettingsUI(){
     const React=window.SP_REACT;
@@ -6317,7 +6372,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       finally{setSourceBusy(false);}
     }
     const accordion=(label,open,...children)=>settingsSection(label,open,
-      h('div',{style:{display:'grid',gap:'12px',paddingTop:'12px'}},...children));
+      h('div',{style:{display:'grid',gap:'12px'}},...children));
     async function savePreference(key,value){
       if(key==='dont_play_music'){
         const response=await window.PhalkGameMusic?.setGameOptions?.(String(appid),value);
@@ -6485,7 +6540,7 @@ const PluginEntryPointMain = () => ({default: function start() {
           ui.status((kind==='progress'?'Progress file':'Achievement definitions')+': '+path,{style:{...formStyles.status,overflowWrap:'anywhere'}}),
           ui.button(kind==='progress'?'Open progress file':'Open definitions file',{onClick:()=>openAchievementFile(kind)}))):null,
       sourceStatus?ui.status(sourceStatus,{role:'status'}):null):null;
-    return h('div',{style:page},
+    return h('div',{ref:useStableSettingsWidth(),style:page},
       accordion('Game preferences',true,
         ui.toggle("Don't play music for this game",dontPlayMusic,value=>run(setMusicStatus,()=>savePreference('dont_play_music',value))),
         shortcut&&ui.toggle("Don't link this game",dontLink,value=>run(setLinkStatus,()=>savePreference('dont_link',value)))),
@@ -6650,6 +6705,10 @@ const PluginEntryPointMain = () => ({default: function start() {
       const doc=input.ownerDocument;
       const label=doc.createElement('label');
       label.textContent='Game launch parameters';
+      const badge=doc.createElement('small');
+      badge.textContent='Phalk NSL';
+      badge.style.cssText='font-size:9px;opacity:0.75;white-space:nowrap;margin-left:8px';
+      label.appendChild(badge);
       label.style.display='block';
       label.style.marginTop='16px';
       const editor=doc.createElement('input');
@@ -6930,7 +6989,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(session.games.has(id))return;
       clearTimeout(session.restoreTimer);
       session.games.set(id,{target:this,args});
-      if(!session.readyAt||Date.now()<session.readyAt)notify('Waiting for Invisible status before launchingâ€¦');
+      if(!session.readyAt||Date.now()<session.readyAt)notify('Waiting for Invisible status before launching\u2026');
       if(session.games.size===1)checkSession();
     }
     try{
@@ -7003,10 +7062,10 @@ const PluginEntryPointMain = () => ({default: function start() {
     }
     return h('div',{style:formStyles.page},ui.section('Library visibility',
       ui.toggle('Hide this game in my library',hidden,change,{disabled:!available}),
-      ui.status('Hidden games are available under View â†’ Hidden Games. Friends can still see when you play.'),
+      ui.status('Hidden games are available under View \u2192 Hidden Games. Friends can still see when you play.'),
       !available?ui.status('Steam library controls are unavailable.',{role:'alert'}):null),
       ui.section('Friends',
-        ui.toggle('Appear invisible while playing this game',invisible,changeInvisible,{disabled:!account||!stopInvisibleLaunch||!privacyReady}),
+        ui.toggle(phalkMenuLabel('Appear invisible while playing this game'),invisible,changeInvisible,{disabled:!account||!stopInvisibleLaunch||!privacyReady}),
         ui.status('Launch from the Steam library. Your whole account appears offline to friends. The plugin waits 2 seconds after Steam confirms Invisible before launching, then 2 seconds after you quit before restoring your status.'),
         !stopInvisibleLaunch?ui.status('Steam launch controls are unavailable.',{role:'alert'}):null,
         error?ui.status(error,{role:'alert'}):null));
@@ -7130,21 +7189,6 @@ const PluginEntryPointMain = () => ({default: function start() {
       if (target) try{navigate(target);}catch{}
     }
     propertyPageLists.clear();
-  }
-  const contextMenuPatches=new Map();
-  const contextMenuKey='phalk-nonsteam-library-menu';
-  function restoreContextMenu(menu,patch) {
-    if(patch.manageWrapper&&menu.BuildManageSubmenu===patch.manageWrapper){
-      if(patch.originalManage)menu.BuildManageSubmenu=patch.originalManage;
-      else delete menu.BuildManageSubmenu;
-    }
-    for(const [target,key,old,value] of patch.fields.reverse()){
-      if(target[key]===value)target[key]=old;
-    }
-  }
-  function clearContextMenus() {
-    for(const [menu,patch] of contextMenuPatches)restoreContextMenu(menu,patch);
-    contextMenuPatches.clear();
   }
   function pathParent(path){return String(path||'').replace(/[\\/]+$/,'').replace(/[\\/][^\\/]+$/,'');}
   function pathLeaf(path){return String(path||'').replace(/[\\/]+$/,'').split(/[\\/]/).pop()||'';}
@@ -7291,7 +7335,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   async function importGamesFromExecutable(){
     const system=window.SteamClient?.System,apps=window.SteamClient?.Apps;
-    if(!system?.OpenFileDialog||!apps?.GetShortcutDataForPath)throw Error('Steamâ€™s executable picker is unavailable.');
+    if(!system?.OpenFileDialog||!apps?.GetShortcutDataForPath)throw Error('Steam\u2019s executable picker is unavailable.');
     let selected;
     try{selected=await system.OpenFileDialog({strTitle:'Import Games',rgFilters:[{strFileTypeName:'Executable files',rFilePatterns:['*.exe'],bUseAsDefault:true},{strFileTypeName:'All files',rFilePatterns:['*.*']} ]});}
     catch(error){
@@ -7332,128 +7376,11 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(message)showGlobalToast('import-games',message,{duration:5000});
     });
   }
-  function nativeMenuItem(fiber) {
-    const component=window.MILLENNIUM_API?.MenuItem;
-    if(component)return component;
-    const stack=fiber.child?[fiber.child]:[];
-    while(stack.length){
-      const child=stack.pop();
-      const props=child.memoizedProps;
-      if(typeof child.type!=='string'&&child.type&&typeof props?.onSelected==='function'&&
-          props.children!=null)return child.type;
-      if(child.child)stack.push(child.child);
-      if(child.sibling)stack.push(child.sibling);
-    }
-  }
   async function removeGameMusic(id){
     const api=window.PhalkGameMusic;
     if(typeof api?.removeTrack!=='function')throw Error('Game music is not ready yet.');
     const response=await api.removeTrack(String(id));
     if(!response?.ok)throw Error(response?.error||'Could not remove the saved track.');
-  }
-  function BigPictureProperties({appid,closeModal,ModalRoot}){
-    const React=window.SP_REACT,h=React.createElement;
-    const ui=useSettingsUI();
-    const panels=[
-      ['Phalk Non-Steam Library',GamePropertiesPanel],
-      ['Manual Achievements',ManualAchievementPropertiesPanel]
-    ];
-    if(supportsCloudSavesApp(appid))panels.push(['Cloud Saves',CloudSavesPropertiesPanel]);
-    if(appid>=0x80000000)panels.push(['Privacy',ShortcutPrivacyPanel]);
-    const [selected,setSelected]=React.useState(()=>GamePropertiesPanel);
-    const scroll=React.useRef(null);
-    React.useEffect(()=>{if(scroll.current)scroll.current.scrollTop=0;},[selected]);
-    const Panel=panels.some(([,component])=>component===selected)?selected:GamePropertiesPanel;
-    const disconnected=Panel!==ShortcutPrivacyPanel&&backendQueue.retryAfter>Date.now();
-    return h(ModalRoot,{closeModal,onCancel:closeModal,bOKDisabled:true},
-      h('div',{style:{width:'100%',minWidth:0,boxSizing:'border-box',margin:'0 auto',maxHeight:'68vh',display:'flex',flexDirection:'column',gap:'12px'}},
-        ui.heading('Game Properties','h2'),
-        h('div',{style:{display:'grid',gridTemplateColumns:'repeat('+Math.min(panels.length,3)+',minmax(0,1fr))',gap:'12px'}},
-          ...panels.map(([label,component])=>ui.button(label,{key:label,primary:Panel===component,onClick:()=>setSelected(()=>component)}))),
-        h('div',{ref:scroll,style:{minHeight:0,minWidth:0,overflow:'auto',paddingRight:'12px'}},
-          disconnected?ui.status(disconnectedMessage,{role:'alert'}):h(Panel,{appid}))));
-  }
-  function openBigPictureProperties(appid){
-    const api=window.MILLENNIUM_API;
-    const exports=Object.values(getWebpack()?.c||{}).flatMap(module=>Object.values(module.exports||{}));
-    const show=exports.find(value=>typeof value==='function'&&String(value).includes('bNeverPopOut')&&String(value).includes('bForcePopOut'));
-    const ModalRoot=exports.find(value=>typeof value==='function'&&String(value).includes('bCloseAfterOK')&&String(value).includes('bHideCloseIcon'))||api?.ModalRoot;
-    const open=show||api?.showModal;
-    if(!ModalRoot||!open)throw Error('Steam modal unavailable');
-    const target=window.g_PopupManager?.GetExistingPopup?.('SP BPM_uid0')?.window||window;
-    return open(window.SP_REACT.createElement(BigPictureProperties,{appid,ModalRoot}),target,{bNeverPopOut:true});
-  }
-  function extendBigPictureMenu() {
-    const React=window.SP_REACT;
-    if(!React?.createElement)return;
-    const active=new Set();
-    for(const fiber of steamDataFibers(true)){
-      const menu=fiber.stateNode;
-      if(!menu?.props?.bInGamepadUI||typeof menu.GetTargetApps!=='function'||
-          typeof menu.GetPrimaryActionMenuItem!=='function'||typeof menu.forceUpdate!=='function')continue;
-      active.add(menu);
-      const apps=menu.GetTargetApps();
-      const id=apps?.length===1?Number(apps[0]?.appid)>>>0:0;
-      const current=menu.props.additionalActions;
-      const actions=Array.isArray(current)?current:current==null?[]:[current];
-      const previous=contextMenuPatches.get(menu);
-      if(previous?.appid===id)continue;
-      if(previous){
-        restoreContextMenu(menu,previous);
-        contextMenuPatches.delete(menu);
-      }
-      if(!id||actions.some(action=>action?.key===contextMenuKey))continue;
-      const Item=nativeMenuItem(fiber);
-      if(!Item)continue;
-      const action=React.createElement(Item,{key:contextMenuKey,
-        onSelected:async()=>{
-          try{await openBigPictureProperties(id);}
-          catch(error){log('Game Properties',error);window.alert?.(String(error));}
-        }},'Phalk Non-Steam Library Properties');
-      const patch={appid:id,fields:[]};
-      const buildManage=menu.BuildManageSubmenu;
-      if(typeof buildManage==='function'){
-        function withPhalk(...args){
-          const manage=buildManage.apply(this,args);
-          return React.createElement(React.Fragment,null,manage,action);
-        }
-        if(Object.hasOwn(menu,'BuildManageSubmenu'))patch.originalManage=buildManage;
-        menu.BuildManageSubmenu=withPhalk;
-        patch.manageWrapper=withPhalk;
-        contextMenuPatches.set(menu,patch);
-        menu.forceUpdate();
-        continue;
-      }
-      const decorated=new WeakMap();
-      function update(target,key){
-        const old=target?.[key];
-        if(!old||typeof old!=='object')return;
-        let value=decorated.get(old);
-        if(!value){
-          const existing=old.additionalActions;
-          const list=Array.isArray(existing)?existing:existing==null?[]:[existing];
-          if(list.some(entry=>entry?.key===contextMenuKey))return;
-          value={...old,additionalActions:[...list,action]};
-          decorated.set(old,value);
-        }
-        target[key]=value;
-        patch.fields.push([target,key,old,value]);
-      }
-      // The menu's MobX render is read-only. Pass the command through the
-      // native additionalActions prop and let Steam render and focus it.
-      contextMenuPatches.set(menu,patch);
-      update(fiber,'memoizedProps');
-      update(fiber,'pendingProps');
-      update(fiber.alternate,'memoizedProps');
-      update(fiber.alternate,'pendingProps');
-      update(menu,'props');
-      menu.forceUpdate();
-    }
-    for(const [menu,patch] of contextMenuPatches){
-      if(active.has(menu))continue;
-      restoreContextMenu(menu,patch);
-      contextMenuPatches.delete(menu);
-    }
   }
   let restorePowerMenu;
   const wrappedAddGameMenus=new WeakMap();
@@ -7468,7 +7395,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(!children.length||children.some(child=>child?.key==='phalk-import-games-item'))return rendered;
       const anchor=children.find(child=>child?.props&&typeof child.props.onSelected==='function');
       if(!anchor)return rendered;
-      const item=React.cloneElement(anchor,{key:'phalk-import-games-item',onSelected:launchImportGame},'Import Game [Phalk NSL]');
+      const item=React.cloneElement(anchor,{key:'phalk-import-games-item',onSelected:launchImportGame},phalkMenuLabel('Import Game'));
       const index=children.indexOf(anchor);
       const next=children.slice();next.splice(index+1,0,item);
       return React.cloneElement(rendered,null,...next);
@@ -7476,13 +7403,52 @@ const PluginEntryPointMain = () => ({default: function start() {
     wrappedAddGameMenus.set(original,AddGameSubmenu);
     return AddGameSubmenu;
   }
+  function pickRandomGame(){
+    const games=window.collectionStore?.GetCollectionForAppType?.(1)?.visibleApps;
+    if(!games?.length){
+      showGlobalToast('random-game','No visible games in your library.');
+      return;
+    }
+    const game=games[Math.floor(Math.random()*games.length)];
+    const ui=window.SteamUIStore;
+    const history=ui?.WindowStore?.MainWindowInstance?.History||ui?.ActiveWindowInstance?.History||window.tempNavStore?.m_history;
+    const appid=Number(game.appid)>>>0;
+    const navigator=ui?.ActiveWindowInstance?.Navigator||ui?.WindowStore?.MainWindowInstance?.Navigator;
+    if(ui?.MainInstanceUIMode===4&&typeof navigator?.App==='function')return navigator.App(appid);
+    const path='/library/app/'+appid;
+    if(history?.push)history.push(path);
+    else if(history?.replace)history.replace(path);
+    else showGlobalToast('random-game','Could not open the game page.');
+  }
+  function randomGameMenuProps(props){
+    const children=props?.children;
+    if(window.SteamUIStore?.MainInstanceUIMode!==4||!props?.label||!Array.isArray(children))return props;
+    if(!children.some(child=>child?.props?.rgApps?.length===1))return props;
+    const key='phalk-random-game';
+    if(children.some(child=>child?.key===key))return props;
+    const index=children[0]?1:0;
+    const item=children.find(child=>typeof child?.props?.onSelected==='function');
+    if(!item)return props;
+    const action=window.SP_REACT.createElement(item.type,{key,onSelected:pickRandomGame},phalkMenuLabel('Pick Random Game'));
+    const next=children.slice();
+    next.splice(index,0,action);
+    return {...props,children:next};
+  }
+  function phalkMenuLabel(label){
+    const React=window.SP_REACT;
+    return React.createElement('span',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:'16px',width:'100%'}},
+      label,React.createElement('small',{style:{fontSize:'9px',opacity:0.75,whiteSpace:'nowrap'}},'Phalk NSL'));
+  }
   function gamesMenuProps(props){
     const items=props?.menuItems;
     if(!Array.isArray(items)||!items.some(item=>item?.name==='#Menu_AddNonSteam')||items.some(item=>item?.phalkImportGame))return props;
-    const separator=items.findIndex(item=>item?.name==='Separator1');
-    const index=separator>=0?separator+1:items.findIndex(item=>item?.name==='#Menu_AddNonSteam')+1;
     const next=items.slice();
-    next.splice(index,0,{name:'Import Game [Phalk NSL]',phalkImportGame:true,onClick:launchImportGame});
+    const library=next.findIndex(item=>item?.name==='#Menu_ViewLibrary');
+    next.splice(library+1,0,
+      {name:'Pick Random Game',children:phalkMenuLabel('Pick Random Game'),onClick:pickRandomGame});
+    const addGame=next.findIndex(item=>item?.name==='#Menu_AddNonSteam');
+    next.splice(addGame+1,0,
+      {name:'Import Game',children:phalkMenuLabel('Import Game'),phalkImportGame:true,onClick:launchImportGame});
     return {...props,menuItems:next};
   }
   function powerMenuProps(props){
@@ -7546,6 +7512,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(!stopped&&type==='span'&&window.SteamUIStore?.MainInstanceUIMode===4)props=bigPictureCloudLabel(props);
       if(!stopped&&props?.pages)props=propertyRouterProps(props);
       if(!stopped)props=gamesMenuProps(props);
+      if(!stopped&&props?.label)props=randomGameMenuProps(props);
       if(!stopped&&props?.label&&Array.isArray(props.children))props=powerMenuProps(props);
       return original.call(this,type,props,...args);
     };
@@ -7558,15 +7525,9 @@ const PluginEntryPointMain = () => ({default: function start() {
   function watchGameProperties() {
     if(stopped)return;
     try{
-      if(window.SteamUIStore?.MainInstanceUIMode===4){
-        if(propertyPageLists.size)removeGameProperties();
-        extendBigPictureMenu();
-      }else{
-        if(contextMenuPatches.size)clearContextMenus();
-        if(shortcutWindowTimer===undefined)observeShortcutWindows();
-        extendGameProperties();
-      }
-    }catch(error){log('Game properties and context menu',error);}
+      if(window.SteamUIStore?.MainInstanceUIMode!==4&&shortcutWindowTimer===undefined)observeShortcutWindows();
+      extendGameProperties();
+    }catch(error){log('Game properties',error);}
     propertyTimer=setTimeout(watchGameProperties,350);
   }
   // Adapt only shortcut controller metadata; restore the original values on unload.
@@ -7860,7 +7821,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       const accordion=(label,description,...children)=>settingsSection(label,label==='Library preferences',
         description?[ui.status(description),...children]:children);
       const Music=window.PhalkGameMusic?.SettingsPanel;
-      return h('div',{style:formStyles.page},
+      return h('div',{ref:useStableSettingsWidth(),style:formStyles.page},
         ui.heading('Phalk Non-Steam Library','h2'),
         ui.section('Library preferences',
           checkbox('autoLink','Automatically link shortcuts to Steam games')),
@@ -7889,7 +7850,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     if (panels && panels[pluginName]===settingsPanel) delete panels[pluginName];
     settingsPanel=undefined;
   }
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),callBackend,writeLaunch,refreshPlayBar,publishOverview,observeStoreOverviews,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,linkAndDownloadStoreArt,cancelLinkAndDownloadStoreArt:cancelStoreArtworkBatch,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;restoreDownloadDetails();stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of [...rows.keys()])unpublishManualRow(id,true,true);restoreAllNativeQueries();restoreNativeProgress();removeLibrarySettings();stopControllers();restoreShortcutClassification();window.PhalkGameMusic?.onDismount?.();removeGameProperties();clearContextMenus();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),phalkMenuLabel,callBackend,writeLaunch,refreshPlayBar,publishOverview,observeStoreOverviews,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,linkAndDownloadStoreArt,cancelLinkAndDownloadStoreArt:cancelStoreArtworkBatch,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;restoreDownloadDetails();stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of [...rows.keys()])unpublishManualRow(id,true,true);restoreAllNativeQueries();restoreNativeProgress();removeLibrarySettings();stopControllers();restoreShortcutClassification();window.PhalkGameMusic?.onDismount?.();removeGameProperties();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   // Queue local reads before scans and store requests can occupy the backend.
   loadFrontendCache('library');
   const initialGame=viewedApp();
@@ -8356,7 +8317,7 @@ function startStoreLibrary({
   }
   function labelUninstall(children,React){
     return Array.isArray(children)?children.map(child=>{
-      if(child?.key==='Uninstall')return React.cloneElement(child,undefined,'Uninstall [Phalk NSL]');
+      if(child?.key==='Uninstall')return React.cloneElement(child,undefined,window.PhalkNonSteamLibrary.phalkMenuLabel('Uninstall'));
       const nested=child?.props?.children;
       return Array.isArray(nested)?React.cloneElement(child,undefined,...labelUninstall(nested,React)):child;
     }):children;
@@ -8439,18 +8400,18 @@ function startStoreLibrary({
             if(!game||!group?.props)return group;
             const children=React.Children.toArray(group.props.children);
             if(game.installed||(lastJob?.app_name===game.app_name&&['running','paused'].includes(lastJob?.state))){
-              if(game.installed)children.push(React.createElement(Item,{key:'PhalkUpdate',onSelected:()=>startOperation('update',game).catch(reportError)},(game.update_available?'Update available':'Check for updates')+' [Phalk NSL]'));
+              if(game.installed)children.push(React.createElement(Item,{key:'PhalkUpdate',onSelected:()=>startOperation('update',game).catch(reportError)},window.PhalkNonSteamLibrary.phalkMenuLabel(game.update_available?'Update available':'Check for updates')));
               if(hasUninstall(children))return React.cloneElement(group,undefined,...labelUninstall(children,React));
               // Steam confirms the action before calling OpenUninstallWizard.
               const onSelected=this.GetOnSelectFunctionForAppActions('Uninstall',apps,client);
-              const item=React.createElement(Item,{key:'Uninstall',onSelected},'Uninstall [Phalk NSL]');
+              const item=React.createElement(Item,{key:'Uninstall',onSelected},window.PhalkNonSteamLibrary.phalkMenuLabel('Uninstall'));
               return React.cloneElement(group,undefined,...children,item);
             }
             if(hasImportExisting(children))return group;
             const onSelected=()=>{
               askInstallFolder(game,doc).then(path=>{if(path)startOperation('import',game,path).catch(reportError);}).catch(reportError);
             };
-            const item=React.createElement(Item,{key:'ImportExistingInstall',onSelected},'Import Installed Game [Phalk NSL]');
+            const item=React.createElement(Item,{key:'ImportExistingInstall',onSelected},window.PhalkNonSteamLibrary.phalkMenuLabel('Import Installed Game'));
             return React.cloneElement(group,undefined,...children,item);
           }
           menu.BuildManageSubmenu=wrapped;
@@ -8856,12 +8817,12 @@ function startStoreLibrary({
           isGog?ui.text?.('Comet executable',cometExe,setCometExe,{placeholder:'Default Comet executable path'}):null,
           ui.text?.(toolName+' executable',executable,setExecutable,{placeholder:'Default '+toolName+' executable path'}),
           ui.button?.('Save settings',{disabled:busy,onClick:save}),
-          ui.status?.(tools+' downloads automatically when first needed. Use Import Installed Game [Phalk NSL] from an uninstalled '+storeName+' game context menu to register files already on disk.')));
+          ui.status?.(tools+' downloads automatically when first needed. Use Import Installed Game from an uninstalled '+storeName+' game context menu to register files already on disk.')));
     }
     function StoreSettings(){
       const [open,setOpen]=React.useState(false);
       const expanded=window.SteamUIStore?.MainInstanceUIMode===4;
-      return window.PhalkNonSteamLibrary.settingsSection(collectionName,open,
+      return window.PhalkNonSteamLibrary.settingsSection(collectionName+' Library',open,
         expanded||open?h(Panel):null,event=>setOpen(event.currentTarget.open));
     }
     settingsSection=()=>h(StoreSettings);

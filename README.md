@@ -48,7 +48,7 @@ When automatic tracking is unavailable, open **Manual Achievements** in the game
 
 Open a non-Steam game in your library and the plugin will look for missing covers, backgrounds and logos. It keeps any artwork you've already chosen.
 
-To add a game from your PC, select **Add a Game → Import Game [Phalk NSL]** and pick the game's executable. The plugin looks for an existing Epic or GOG installation. For other games, you can choose a match from IGDB or add the game directly.
+To add a game from your PC, select **Add a Game → Import Game** and pick the game's executable. The plugin looks for an existing Epic or GOG installation. For other games, you can choose a match from IGDB or add the game directly.
 
 Link a shortcut to its Steam counterpart to see which friends play it, read news and browse community posts. Steam's controller panel can also show the game's controller support. For games without a Steam match, you can still see screenshots, artwork and trailers from IGDB when available.
 
@@ -60,7 +60,7 @@ Open **Game link** in the game's properties to change the match or edit the game
 
 ## Privacy
 
-On desktop, open **Properties → Privacy** for a non-Steam game. In Big Picture, open **Phalk Non-Steam Library Properties → Privacy**.
+On desktop, open **Properties → Privacy** for a non-Steam game. In Big Picture, open **Properties → Privacy**.
 
 - **Hide this game in my library** moves the game to **View → Hidden Games**. Turn the setting off to show it again. Friends can still see when you play.
 - **Appear invisible while playing this game** makes your entire Steam account appear offline to friends. This option is off by default. Turn it on for the games you want and launch them with **Play** in the Steam library.
@@ -75,7 +75,7 @@ Connect your Epic Games or GOG account and choose **Add all**. Steam gets a coll
 
 In **GOG Library**, turn on **Import hidden GOG games** to include them in new imports. Leave **Keep them hidden in Steam** on to find them under **View → Hidden Games**, or turn it off to show them in your library.
 
-You can import an existing installation and play without downloading the game again. If the plugin misses it, choose **Import Installed Game [Phalk NSL]** from the game's menu and select its folder.
+You can import an existing installation and play without downloading the game again. If the plugin misses it, choose **Import Installed Game** from the game's menu and select its folder.
 
 For a new installation, open the game's page in Steam to check the required disk space and start the download. Steam shows **Preparing to download...** while the downloader is getting ready, followed by the current percentage and download speed.
 
@@ -178,7 +178,7 @@ Opening an Epic or GOG game page triggers a playtime check. The plugin reads Epi
 
 ### Game matching, artwork and community content
 
-**Import Game [Phalk NSL]** checks the selected executable against Epic and GOG installation records. If neither store recognizes it, the plugin searches IGDB by game name and lets you choose a result or add a local shortcut.
+**Import Game** checks the selected executable against Epic and GOG installation records. If neither store recognizes it, the plugin searches IGDB by game name and lets you choose a result or add a local shortcut.
 
 For existing shortcuts, the plugin can link a Steam AppID automatically. In **Game link**, search Steam or IGDB, or enter a Steam AppID or store URL. You can override the name, description, developers, publishers and release date, or remove the link and overrides. Automatic Steam linking can be disabled globally or per game.
 
@@ -217,7 +217,7 @@ The plugin uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) to save audio from a 
 
 Music settings let you control playback in Big Picture, on desktop and while Steam is in the background. You can also allow music downloads for uninstalled Steam games and choose or update the yt-dlp and FFmpeg executables.
 
-Big Picture exposes plugin settings through **Nate's Plugins Hub** and per-game controls through **Phalk Non-Steam Library Properties**. The **Sign out of Windows** power menu action runs `shutdown.exe /l` to end the current Windows session.
+Big Picture exposes plugin settings through **Nate's Plugins Hub** and per-game controls through **Properties**. The **Sign out of Windows** power menu action runs `shutdown.exe /l` to end the current Windows session.
 
 ### Maintenance
 
