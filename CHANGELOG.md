@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.4
+
+* **GOG and Epic achievements:** Achievement popups are faster now.
+
 ## 0.5.3
 
 * **Duplicate games:** Games with the same name are now grouped into a single library entry. The game page shows how many versions are hidden.
