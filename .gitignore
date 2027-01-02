@@ -1,0 +1,46 @@
+# Python caches
+__pycache__/
+.pytest_cache/
+*.py[cod]
+/tests/
+
+# Dependencies
+node_modules/
+
+# Local release tools
+/release.cmd
+/scripts/release.ps1
+/releases/
+
+# Archives and backups
+*.zip
+*.7z
+*.rar
+*.bundle
+*.bak
+Roteiro-Steam.html
+
+# Local development settings
+.gitignore
+.vscode/
+.idea/
+.reptclip/
+.reptclipignore
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+*.dmp
+
+# Credentials
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
