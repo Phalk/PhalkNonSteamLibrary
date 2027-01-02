@@ -2,7 +2,7 @@
 
 ## 0.5.4
 
-* **GOG and Epic achievements:** Achievement popups are faster now.
+* **GOG and Epic achievements:** Unlock popups are faster and more reliable now (while the game is running).
 
 ## 0.5.3
 
