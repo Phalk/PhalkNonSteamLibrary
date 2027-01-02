@@ -40,6 +40,7 @@ local function rememberNegative(namespace,appid)
 end
 
 function ResetEpicAchievementSearch(appid,account)
+  if accountStates[account] then accountStates[account].achievementSchemas=nil end
   if type(account)=='string' and account:match('^%d+$') then assetCache[account]=nil end
   local entries,updated=negatives(),{}
   local changed=false
@@ -310,9 +311,17 @@ function GetEpicPlaytime(game,steamAccount)
 end
 local schemaQuery=[[query Achievement($SandboxId: String!, $Locale: String!) { Achievement { productAchievementsRecordBySandbox(sandboxId: $SandboxId, locale: $Locale) { productId achievements { achievement { name hidden unlockedDisplayName unlockedDescription unlockedIconLink lockedIconLink XP rarity { percent } } } } } }]]
 local playerQuery=[[query playerProfileAchievementsByProductId($EpicAccountId: String!, $ProductId: String!) { PlayerProfile { playerProfile(epicAccountId: $EpicAccountId) { productAchievements(productId: $ProductId) { ... on PlayerProductAchievementsResponseSuccess { data { playerAchievements { playerAchievement { achievementName unlocked unlockDate } } } } } } } }]]
-local function graph(token,account,query,variables)
+local function graph(token,account,query,variables,session)
+  if os.time()<(session.achievementRetryAt or 0) then return nil end
   local body=json.encode({query=query,variables=variables})
   local res=epicRequest(graphUrl,token,account,'POST',body)
+  if res and tonumber(res.status)==429 then
+    local headers=type(res.headers)=='table' and res.headers or {}
+    local wait=math.max(60,tonumber(headers['retry-after'] or headers['Retry-After']) or 0)
+    session.achievementRetryAt=os.time()+wait
+    config.log('Epic achievements: HTTP 429; retry after '..wait..'s')
+    return nil
+  end
   local data=decode(res)
   if data and not data.errors then return data.data end
 end
@@ -324,7 +333,7 @@ local function timestamp(value)
   if m<3 then y=y-1;m=m+12 end
   return(365*y+math.floor(y/4)-math.floor(y/100)+math.floor(y/400)+math.floor((153*(m-3)+2)/5)+d-719469)*86400+h*3600+mi*60+s
 end
-function FindEpicAchievements(game,steamAccount)
+function FindEpicAchievements(game,steamAccount,running)
   if type(game)~='table'or not validAccount(steamAccount)then return nil end
   local appid=string.format('%.0f',tonumber(game.appid) or 0)
   local entries=negatives()
@@ -336,11 +345,18 @@ function FindEpicAchievements(game,steamAccount)
   local negative=type(entries[gameKey])=='table' and entries[gameKey][appid]
   if type(negative)=='number' and os.time()-negative<86400 then return nil end
   local function fetchSchema(locale)
-    local data=graph(token.accessToken,token.accountId,schemaQuery,{SandboxId=asset.namespace,Locale=locale})
+    local data=graph(token.accessToken,token.accountId,schemaQuery,{SandboxId=asset.namespace,Locale=locale},s)
     return data,data and data.Achievement and data.Achievement.productAchievementsRecordBySandbox
   end
   local _,locale=require('phalk_language')(game.language)
-  local schemaData,schema=fetchSchema(locale)
+  s.achievementSchemas=s.achievementSchemas or {}
+  local cached=s.achievementSchemas[gameKey]
+  local schemaData,schema
+  if running and cached and cached.locale==locale and os.time()-cached.at<3600 then
+    schemaData,schema=true,cached.schema
+  else
+    schemaData,schema=fetchSchema(locale)
+  end
   if locale~='en-US' and (type(schema)~='table' or type(schema.achievements)~='table' or not next(schema.achievements)) then
     schemaData,schema=fetchSchema('en-US')
   end
@@ -350,6 +366,7 @@ function FindEpicAchievements(game,steamAccount)
     return nil
   end
   if type(schema)~='table' or type(schema.achievements)~='table' then return nil end
+  if schemaData~=true then s.achievementSchemas[gameKey]={at=os.time(),locale=locale,schema=schema} end
   local items,unlocks={},{}
   for _,entry in ipairs(schema.achievements)do
     local a=entry and entry.achievement
@@ -361,10 +378,11 @@ function FindEpicAchievements(game,steamAccount)
   if #items==0 then return nil end
   local productId=schema.productId
   if type(productId)=='string'and productId~=''then
-    local progress=graph(token.accessToken,token.accountId,playerQuery,{EpicAccountId=token.accountId,ProductId=productId})
+    local progress=graph(token.accessToken,token.accountId,playerQuery,{EpicAccountId=token.accountId,ProductId=productId},s)
     local profile=progress and progress.PlayerProfile and progress.PlayerProfile.playerProfile
     local pdata=profile and profile.productAchievements and profile.productAchievements.data
-    for _,entry in ipairs(pdata and pdata.playerAchievements or{})do
+    if type(pdata)~='table' or type(pdata.playerAchievements)~='table' then return nil end
+    for _,entry in ipairs(pdata.playerAchievements)do
       local a=entry and entry.playerAchievement
       if a and a.unlocked==true and a.achievementName then local when=timestamp(a.unlockDate);if when then unlocks[a.achievementName]=when end end
     end

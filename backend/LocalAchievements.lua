@@ -403,6 +403,27 @@ function ClearRetroScanCache(account)
     end
   end
 end
+local function refreshRunningProgress(provider, lookup, game, account, running)
+  local started=os.time()
+  local ok,row=pcall(lookup,game,account,running)
+  if running then
+    local finished=os.time()
+    local result='unavailable'
+    if ok and row then
+      local count,latest=0,0
+      for _,time in pairs(row.unlocks or {}) do
+        count=count+1
+        latest=math.max(latest,tonumber(time) or 0)
+      end
+      result='unlocked='..count
+      if latest>0 then result=result..' latest_age='..(finished-latest)..'s' end
+    end
+    log(string.format('running achievements %s app=%.0f elapsed=%ds %s',provider,game.appid,
+      finished-started,result))
+  end
+  if ok then return row end
+end
+
 function ScanLocal(payload)
   local started=os.clock()
   if type(payload) ~= 'string' or #payload > 200000 then return '[]' end
@@ -446,17 +467,37 @@ function ScanLocal(payload)
         local sourceSuppressed=preferred=='none'
         local choiceAttempted=false
         local choiceLoaded=false
+        if cached and not running then cached.cometMissingSince=nil end
         if sourceSuppressed then
           cached={signature=signature,row=nil,expires=now+300,running=running,localOnly=localOnly}
           scanCache[id]=cached;previous=nil;source=nil;found=nil
         end
         if not sourceSuppressed then
-        if preferred and source~=preferred then
+        local liveGog=running and not localOnly and
+          (preferred=='gog' or not preferred and (source=='gog' or provider=='gog' and not source))
+        if liveGog then
+          local ok,row=pcall(FindCometAchievements,game,request.account,previous)
+          if ok and row then
+            found=row
+            if cached then cached.cometMissingSince=nil end
+          else
+            cached=cached or {signature=signature,expires=0}
+            scanCache[id]=cached
+            cached.cometMissingSince=cached.cometMissingSince or now
+            found=source=='gog' and previous or nil
+            if now>=cached.cometMissingSince+30 and now>=(cached.lastGog or 0)+30 then
+              cached.lastGog=now
+              local remote=refreshRunningProgress('gog',FindGOGAchievements,game,request.account,true)
+              if remote then cached.row=remote;found=remote end
+            end
+          end
+          choiceAttempted=true
+        elseif preferred and source~=preferred then
           choiceAttempted=true
           local ok,row=pcall(function()
             if preferred=='phalk-local' then return local_reader.find(game,config['steamshortcut_'..id]) end
             if preferred=='gog' then return FindGOGAchievements(game,request.account) end
-            if preferred=='epic' then return FindEpicAchievements(game,request.account) end
+            if preferred=='epic' then return FindEpicAchievements(game,request.account,running) end
             if preferred=='retroachievements' then return FindRetroAchievements(game,request.account,running,nil,true) end
           end)
           cached=cached or {signature=signature}
@@ -477,16 +518,16 @@ function ScanLocal(payload)
         elseif source=='epic' then
           if localOnly then
             found=nil
-          elseif not choiceLoaded and (force or now>=cached.lastEpic+(running and 60 or 300)) then
+          elseif not choiceLoaded and (force or now>=cached.lastEpic+(running and 30 or 300)) then
             cached.lastEpic=now
-            local ok,row=pcall(FindEpicAchievements,game,request.account)
-            if ok and row then cached.row=row;found=row end
+            local row=refreshRunningProgress('epic',FindEpicAchievements,game,request.account,running)
+            if row then cached.row=row;found=row end
           end
         elseif source=='gog' then
           if not choiceLoaded and (force or not cached.lastGog or now>=cached.lastGog+(running and 60 or 300)) then
             cached.lastGog=now
-            local ok,row=pcall(FindGOGAchievements,game,request.account)
-            if ok and row then cached.row=row;found=row end
+            local row=refreshRunningProgress('gog',FindGOGAchievements,game,request.account,running)
+            if row then cached.row=row;found=row end
           end
         elseif source=='phalk-local' and previous._definition and previous._progress and local_reader._result then
           if not choiceLoaded and (running or force or now>=cached.expires) then
@@ -512,10 +553,10 @@ function ScanLocal(payload)
         end
         local fallback=valid and not game.steam_appid and not localOnly and
           (not found or found.source=='local-template' or found.source=='local-progress')
-        if fallback and provider~='gog' and (force or not cached.lastEpic or now>=cached.lastEpic+(running and 60 or 300)) then
+        if fallback and provider~='gog' and (force or not cached.lastEpic or now>=cached.lastEpic+(running and 30 or 300)) then
           cached.lastEpic=now
-          local ok,row=pcall(FindEpicAchievements,game,request.account)
-          if ok and row then cached.row=row;found=row end
+          local row=refreshRunningProgress('epic',FindEpicAchievements,game,request.account,running)
+          if row then cached.row=row;found=row end
         end
         if fallback and (not found or found.source=='local-template' or found.source=='local-progress') and
             (force or not cached.lastRetro or now>=cached.lastRetro+(running and 60 or 300)) then
@@ -957,7 +998,7 @@ local frontend = [==========[
       if(!rows.size)return;
       const user=window.friendStore?.currentUserSteamID?.ConvertTo64BitString?.(), available=queryClients();
       const indexes=new Map(); for (const client of available) if(typeof client.getQueryState!=='function')try { indexes.set(client,new Map(client.getQueryCache().getAll().filter(q=>q.queryKey?.[0]==='achievements').map(q=>[JSON.stringify(q.queryKey),q]))); } catch {}
-      const activeIds=new Set([viewedApp(),...runningShortcuts(true)]);
+      const activeIds=new Set([viewedApp(),...runningAchievementApps()]);
       for(const id of activeIds){
         const row=rows.get(id);
         if(!row?.achievements?.length)continue;
@@ -1346,12 +1387,23 @@ local frontend = [==========[
 -- BEGIN FRONTEND
 local frontend = [==========[
   function sameRow(a,b){
+    if(a?.comet!==b.comet)return false;
     if(!a||a.source!==b.source||a.key!==b.key||a.title!==b.title||a.achievements.length!==b.achievements.length)return false;
     const keys=['id','name','description','icon','icon_locked','hidden','global_pct'];
     for(let i=0;i<b.achievements.length;i++)if(keys.some(k=>a.achievements[i]?.[k]!==b.achievements[i]?.[k]))return false;
     const x=a.unlocks||{},y=b.unlocks||{};return Object.keys(x).length===Object.keys(y).length&&Object.keys(y).every(k=>Object.hasOwn(x,k)&&x[k]===y[k]);
   }
   function rowKey(user,id){return rowPrefix+languageKey()+user+'.'+id;}
+  function preserveCometUnlocks(id,row){
+    const live=rows.get(id);
+    if(row.source!=='gog'||!live?.comet||live.key!==row.key||row.comet)return;
+    // The GOG profile can lag behind Comet during a fallback or after exit.
+    for(const [key,time] of Object.entries(live.unlocks||{})){
+      if(row.unlocks[key]!==undefined)continue;
+      row.unlocks[key]=time;
+      row.comet=true;
+    }
+  }
   function persistRow(user,id,row){
     if(user&&id>=0x80000000&&row?.achievements?.length&&!isManualRow(row))
       cacheWrite(rowKey(user,id),{at:Date.now(),row});
@@ -1439,10 +1491,24 @@ local frontend = [==========[
     publishNativeActivity?.(id);
     return user;
   }
+  const achievementLifetimes=new Map();
+  function trackAchievementLifetime({unAppID,bRunning}){
+    const id=Number(unAppID)>>>0;
+    if(stopped||id<0x80000000)return;
+    if(bRunning===false)achievementLifetimes.delete(id);
+    if(bRunning===true)achievementLifetimes.set(id,currentSteamAccount());
+  }
   function runningShortcuts(includeLocalSteam=false){
     try{return new Set((window.SteamUIStore?.RunningApps||[]).map(app=>Number(app?.appid)>>>0).filter(id=>id>=0x80000000||
       includeLocalSteam&&steamManualChecks.get(id)?.value===true&&
       (localTemplates.has(id)||['phalk-local','local-progress'].includes(rows.get(id)?.source))));}catch{return new Set();}
+  }
+  function runningAchievementApps(){
+    const running=runningShortcuts(true);
+    // Steam can clear RunningApps on reconnect while the game process is still alive.
+    const user=currentSteamAccount();
+    if(user)for(const [id,owner] of achievementLifetimes)if(owner===user)running.add(id);
+    return running;
   }
   function notificationTarget(store) {
     if (typeof store?.GetNotificationTargets!=='function' ||
@@ -1532,23 +1598,48 @@ local frontend = [==========[
   function observeRunningRow(id,row,session){
     const unlocked=new Set(Object.keys(row.unlocks||{}));
     const identity=String(row.source)+'|'+String(row.key||'');
-    if(session.identity!==identity){session.identity=identity;session.seen=new Set(unlocked);session.known=new Set(row.achievements.map(a=>String(a.id)));return [];}
+    if(session.identity!==identity){
+      session.identity=identity;
+      session.seen=new Set(unlocked);
+      session.known=new Set(row.achievements.map(a=>String(a.id)));
+      session.pending=new Map();
+      session.nextToastAt=0;
+      return [];
+    }
     const fresh=[];
-    for(const a of row.achievements){const key=String(a.id);if(unlocked.has(key)&&!session.seen.has(key)&&session.known.has(key))fresh.push(a);session.known.add(key);}
+    for(const a of row.achievements){
+      const key=String(a.id);
+      if(unlocked.has(key)&&session.known.has(key)&&!session.seen.has(key))fresh.push(a);
+      session.known.add(key);
+    }
     for(const key of unlocked)session.seen.add(key);
-    return fresh;
+    return fresh.sort((a,b)=>row.unlocks[a.id]-row.unlocks[b.id]);
+  }
+  function sendRunningToast(id,row,session){
+    if(!qolSettings.achievementToasts){session.pending.clear();return;}
+    if(session.nextToastAt>Date.now())return;
+    const next=session.pending.entries().next().value;
+    if(!next)return;
+    const [key,entry]=next;
+    const sent=notifyUnlock(id,row,entry.achievement);
+    entry.attempts++;
+    log('Achievement notification',id,'attempt',entry.attempts,sent?'submitted':'failed');
+    if(sent||entry.attempts>=5)session.pending.delete(key);
+    if(!sent)toastStore=undefined;
+    session.nextToastAt=Date.now()+(sent?4000:3000);
   }
   const localExitScans=new Set();
+  let retryRunningScan=false;
   async function scanRunning(){
     if(stopped)return;clearTimeout(runningTimer);const started=Date.now();let delay=1000;
     try{
-      const running=runningShortcuts(true);
+      const running=runningAchievementApps();
       const focused=viewedApp();
       if(running.has(focused)&&!runningSessions.has(focused))recordFirstPlay(focused,Math.floor(Date.now()/1000));
       for(const id of runningSessions.keys()){
         if(running.has(id))continue;
         runningSessions.delete(id);
-        if(rows.get(id)?.source==='phalk-local')localExitScans.add(id);
+        if(rows.get(id)?.source==='phalk-local'||rows.get(id)?.comet)localExitScans.add(id);
       }
       pollCloudStatus(running);
       // The game can flush local progress on exit. Re-read it without emitting
@@ -1556,7 +1647,7 @@ local frontend = [==========[
       if(localExitScans.size&&!busy){
         const id=localExitScans.values().next().value;
         localExitScans.delete(id);
-        if(!running.has(id)&&rows.get(id)?.source==='phalk-local')await scan(true,id);
+        if(!running.has(id)&&(rows.get(id)?.source==='phalk-local'||rows.get(id)?.comet))await scan(true,id);
       }
       if(!running.size)return;
       const user=prepareSelected(0,true);if(!user)return;
@@ -1571,22 +1662,36 @@ local frontend = [==========[
       const sessions=new Map(tracked.map(id=>[id,runningSessions.get(id)]));
       busy=true;
       try{
-        const result=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:ids.map(String),running:true,includeInstalled:true})});
+        const retry=retryRunningScan;
+        retryRunningScan=false;
+        let result;
+        try{
+          result=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:ids.map(String),running:true,includeInstalled:true,force:retry})});
+        }catch(error){
+          if(!retry&&error?.message==='Backend timeout: ScanLocal')retryRunningScan=true;
+          throw error;
+        }
         if(stopped||account!==user||(window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.()!==user||!Array.isArray(result))return;
-        const active=runningShortcuts(true),toasts=[];let changed=false;
+        const active=runningAchievementApps(),toasts=[];let changed=false;
         for(const row of result){const id=Number(row?.appid)>>>0,session=sessions.get(id);
           if(!session||session!==runningSessions.get(id)||!active.has(id)||!row)continue;
           changed=(await observeLocalAchievementSource(id,row))||changed;
           if(stopped||account!==user)return;
           if(row.source==='local-template'||row.source==='local-progress'||!row.achievements?.length)continue;
-          for(const a of observeRunningRow(id,row,session)){
-              if(qolSettings.achievementToasts)toasts.push([id,row,a]);
+          preserveCometUnlocks(id,row);
+          for(const achievement of observeRunningRow(id,row,session)){
+            session.pending.set(String(achievement.id),{achievement,attempts:0});
           }
-          if(!sameRow(rows.get(id),row)){rows.set(id,row);persistRow(user,id,row);changed=true;}
+          if(session.pending.size)toasts.push([id,row,session]);
+          if(!sameRow(rows.get(id),row)){
+            rows.set(id,row);
+            persistRow(user,id,row);
+            changed=true;
+          }
           scanDue.set(String(id),Date.now()+300000);
         }
         if(changed){clearTimeout(nativeTimer);updateNative();publishLibraryData();}
-        for(const args of toasts)notifyUnlock(...args);
+        for(const args of toasts)sendRunningToast(...args);
       }finally{busy=false;}
     }catch(e){console.warn('[PhalkLocalAchievements] running achievements',e);}
     finally{if(!stopped)runningTimer=setTimeout(scanRunning,Math.max(0,delay-(Date.now()-started)));}
@@ -1611,7 +1716,7 @@ local frontend = [==========[
       if(stopped||account!==user)return;
       if(candidate>0&&!rows.has(candidate)&&manualProgress(user,candidate)?.manualOptIn)manualTemplate(candidate);
       else if(candidate>0&&candidate<0x80000000&&!rows.has(candidate))manualTemplate(candidate);
-      const batch=[],running=runningShortcuts(true);
+      const batch=[],running=runningAchievementApps();
       const recheckStore=changed&&isStoreAchievementShortcut(candidate)&&
         !rows.has(candidate)&&!activityAttempted.has(candidate);
       if(isShortcut&&(force||recheckStore||(changed&&running.has(candidate))||now>=(scanDue.get(selected)||0)))batch.push(selected);
@@ -1640,6 +1745,7 @@ local frontend = [==========[
         if(stopped||account!==user)return;
         if(!row.achievements?.length)continue;
         if(['phalk-local','gog','epic','retroachievements'].includes(row.source)){
+          preserveCometUnlocks(id,row);
           persistRow(user,id,row);
           if(!sameRow(rows.get(id),row)){rows.set(id,row);count++;}
         }

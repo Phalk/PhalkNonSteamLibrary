@@ -630,8 +630,20 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(backendQueue.retryAfter>Date.now())throw Error(disconnectedMessage);
       client=client||window.Millennium||window.MILLENNIUM_API?.Millennium;
       if(!client?.callServerMethod)throw Error('Millennium backend is starting.');
+      // Launcher downloads have their own five-minute HTTP timeout.
+      const storeRequest=method==='EpicGamesRPC'||method==='GOGRPC';
+      let timeoutMs=60000;
+      if(method==='ScanLocal')timeoutMs=15000;
+      if(storeRequest&&/"action":"(start|status|poll)"/.test(args?.payload||''))timeoutMs=330000;
+      let timer;
       try{
-        const result=await client.callServerMethod(pluginName,method,args);
+        const timeout=new Promise((_,reject)=>{
+          timer=setTimeout(()=>{
+            log('Backend timeout',method,timeoutMs,'ms');
+            reject(Error('Backend timeout: '+method));
+          },timeoutMs);
+        });
+        const result=await Promise.race([client.callServerMethod(pluginName,method,args),timeout]);
         backendQueue.retryAfter=0;
         return result;
       }catch(error){
@@ -639,10 +651,13 @@ const PluginEntryPointMain = () => ({default: function start() {
         backendQueue.retryAfter=Date.now()+5000;
         log('Backend disconnected',method,error);
         throw Error(disconnectedMessage);
+      }finally{
+        clearTimeout(timer);
       }
     };
     const pending=backendQueue.pending ||= [];
     const priority=method==='GetStoreShortcutState'||method==='GetStoreShortcutIconPaths'||
+      (method==='ScanLocal'&&args?.payload?.includes('"running":true'))||
       method==='GetGameTime'||method==='GetUserDocument'||
       (method==='GetFrontendCache'&&/\"namespace\":\"(library|activity|achievements|definitions)\"/.test(args?.payload||''))||
       (['EpicGamesRPC','GOGRPC'].includes(method)&&args?.payload?.includes('"action":"installed"'));
@@ -3944,7 +3959,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(!rows.size)return;
       const user=window.friendStore?.currentUserSteamID?.ConvertTo64BitString?.(), available=queryClients();
       const indexes=new Map(); for (const client of available) if(typeof client.getQueryState!=='function')try { indexes.set(client,new Map(client.getQueryCache().getAll().filter(q=>q.queryKey?.[0]==='achievements').map(q=>[JSON.stringify(q.queryKey),q]))); } catch {}
-      const activeIds=new Set([viewedApp(),...runningShortcuts(true)]);
+      const activeIds=new Set([viewedApp(),...runningAchievementApps()]);
       for(const id of activeIds){
         const row=rows.get(id);
         if(!row?.achievements?.length)continue;
@@ -4499,12 +4514,23 @@ const PluginEntryPointMain = () => ({default: function start() {
 // BEGIN: LocalAchievements / Scanning, progress and notifications
 // ================================================================
   function sameRow(a,b){
+    if(a?.comet!==b.comet)return false;
     if(!a||a.source!==b.source||a.key!==b.key||a.title!==b.title||a.achievements.length!==b.achievements.length)return false;
     const keys=['id','name','description','icon','icon_locked','hidden','global_pct'];
     for(let i=0;i<b.achievements.length;i++)if(keys.some(k=>a.achievements[i]?.[k]!==b.achievements[i]?.[k]))return false;
     const x=a.unlocks||{},y=b.unlocks||{};return Object.keys(x).length===Object.keys(y).length&&Object.keys(y).every(k=>Object.hasOwn(x,k)&&x[k]===y[k]);
   }
   function rowKey(user,id){return rowPrefix+languageKey()+user+'.'+id;}
+  function preserveCometUnlocks(id,row){
+    const live=rows.get(id);
+    if(row.source!=='gog'||!live?.comet||live.key!==row.key||row.comet)return;
+    // The GOG profile can lag behind Comet during a fallback or after exit.
+    for(const [key,time] of Object.entries(live.unlocks||{})){
+      if(row.unlocks[key]!==undefined)continue;
+      row.unlocks[key]=time;
+      row.comet=true;
+    }
+  }
   function persistRow(user,id,row){
     if(user&&id>=0x80000000&&row?.achievements?.length&&!isManualRow(row))
       cacheWrite(rowKey(user,id),{at:Date.now(),row});
@@ -4592,10 +4618,24 @@ const PluginEntryPointMain = () => ({default: function start() {
     publishNativeActivity?.(id);
     return user;
   }
+  const achievementLifetimes=new Map();
+  function trackAchievementLifetime({unAppID,bRunning}){
+    const id=Number(unAppID)>>>0;
+    if(stopped||id<0x80000000)return;
+    if(bRunning===false)achievementLifetimes.delete(id);
+    if(bRunning===true)achievementLifetimes.set(id,currentSteamAccount());
+  }
   function runningShortcuts(includeLocalSteam=false){
     try{return new Set((window.SteamUIStore?.RunningApps||[]).map(app=>Number(app?.appid)>>>0).filter(id=>id>=0x80000000||
       includeLocalSteam&&steamManualChecks.get(id)?.value===true&&
       (localTemplates.has(id)||['phalk-local','local-progress'].includes(rows.get(id)?.source))));}catch{return new Set();}
+  }
+  function runningAchievementApps(){
+    const running=runningShortcuts(true);
+    // Steam can clear RunningApps on reconnect while the game process is still alive.
+    const user=currentSteamAccount();
+    if(user)for(const [id,owner] of achievementLifetimes)if(owner===user)running.add(id);
+    return running;
   }
   function notificationTarget(store) {
     if (typeof store?.GetNotificationTargets!=='function' ||
@@ -4685,23 +4725,48 @@ const PluginEntryPointMain = () => ({default: function start() {
   function observeRunningRow(id,row,session){
     const unlocked=new Set(Object.keys(row.unlocks||{}));
     const identity=String(row.source)+'|'+String(row.key||'');
-    if(session.identity!==identity){session.identity=identity;session.seen=new Set(unlocked);session.known=new Set(row.achievements.map(a=>String(a.id)));return [];}
+    if(session.identity!==identity){
+      session.identity=identity;
+      session.seen=new Set(unlocked);
+      session.known=new Set(row.achievements.map(a=>String(a.id)));
+      session.pending=new Map();
+      session.nextToastAt=0;
+      return [];
+    }
     const fresh=[];
-    for(const a of row.achievements){const key=String(a.id);if(unlocked.has(key)&&!session.seen.has(key)&&session.known.has(key))fresh.push(a);session.known.add(key);}
+    for(const a of row.achievements){
+      const key=String(a.id);
+      if(unlocked.has(key)&&session.known.has(key)&&!session.seen.has(key))fresh.push(a);
+      session.known.add(key);
+    }
     for(const key of unlocked)session.seen.add(key);
-    return fresh;
+    return fresh.sort((a,b)=>row.unlocks[a.id]-row.unlocks[b.id]);
+  }
+  function sendRunningToast(id,row,session){
+    if(!qolSettings.achievementToasts){session.pending.clear();return;}
+    if(session.nextToastAt>Date.now())return;
+    const next=session.pending.entries().next().value;
+    if(!next)return;
+    const [key,entry]=next;
+    const sent=notifyUnlock(id,row,entry.achievement);
+    entry.attempts++;
+    log('Achievement notification',id,'attempt',entry.attempts,sent?'submitted':'failed');
+    if(sent||entry.attempts>=5)session.pending.delete(key);
+    if(!sent)toastStore=undefined;
+    session.nextToastAt=Date.now()+(sent?4000:3000);
   }
   const localExitScans=new Set();
+  let retryRunningScan=false;
   async function scanRunning(){
     if(stopped)return;clearTimeout(runningTimer);const started=Date.now();let delay=1000;
     try{
-      const running=runningShortcuts(true);
+      const running=runningAchievementApps();
       const focused=viewedApp();
       if(running.has(focused)&&!runningSessions.has(focused))recordFirstPlay(focused,Math.floor(Date.now()/1000));
       for(const id of runningSessions.keys()){
         if(running.has(id))continue;
         runningSessions.delete(id);
-        if(rows.get(id)?.source==='phalk-local')localExitScans.add(id);
+        if(rows.get(id)?.source==='phalk-local'||rows.get(id)?.comet)localExitScans.add(id);
       }
       pollCloudStatus(running);
       // The game can flush local progress on exit. Re-read it without emitting
@@ -4709,7 +4774,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(localExitScans.size&&!busy){
         const id=localExitScans.values().next().value;
         localExitScans.delete(id);
-        if(!running.has(id)&&rows.get(id)?.source==='phalk-local')await scan(true,id);
+        if(!running.has(id)&&(rows.get(id)?.source==='phalk-local'||rows.get(id)?.comet))await scan(true,id);
       }
       if(!running.size)return;
       const user=prepareSelected(0,true);if(!user)return;
@@ -4724,22 +4789,36 @@ const PluginEntryPointMain = () => ({default: function start() {
       const sessions=new Map(tracked.map(id=>[id,runningSessions.get(id)]));
       busy=true;
       try{
-        const result=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:ids.map(String),running:true,includeInstalled:true})});
+        const retry=retryRunningScan;
+        retryRunningScan=false;
+        let result;
+        try{
+          result=await rpc('ScanLocal',{payload:JSON.stringify({account:String(user),ids:ids.map(String),running:true,includeInstalled:true,force:retry})});
+        }catch(error){
+          if(!retry&&error?.message==='Backend timeout: ScanLocal')retryRunningScan=true;
+          throw error;
+        }
         if(stopped||account!==user||(window.friendStore?.currentUserSteamID||window.appStore?.m_cm?.steamid)?.GetAccountID?.()!==user||!Array.isArray(result))return;
-        const active=runningShortcuts(true),toasts=[];let changed=false;
+        const active=runningAchievementApps(),toasts=[];let changed=false;
         for(const row of result){const id=Number(row?.appid)>>>0,session=sessions.get(id);
           if(!session||session!==runningSessions.get(id)||!active.has(id)||!row)continue;
           changed=(await observeLocalAchievementSource(id,row))||changed;
           if(stopped||account!==user)return;
           if(row.source==='local-template'||row.source==='local-progress'||!row.achievements?.length)continue;
-          for(const a of observeRunningRow(id,row,session)){
-              if(qolSettings.achievementToasts)toasts.push([id,row,a]);
+          preserveCometUnlocks(id,row);
+          for(const achievement of observeRunningRow(id,row,session)){
+            session.pending.set(String(achievement.id),{achievement,attempts:0});
           }
-          if(!sameRow(rows.get(id),row)){rows.set(id,row);persistRow(user,id,row);changed=true;}
+          if(session.pending.size)toasts.push([id,row,session]);
+          if(!sameRow(rows.get(id),row)){
+            rows.set(id,row);
+            persistRow(user,id,row);
+            changed=true;
+          }
           scanDue.set(String(id),Date.now()+300000);
         }
         if(changed){clearTimeout(nativeTimer);updateNative();publishLibraryData();}
-        for(const args of toasts)notifyUnlock(...args);
+        for(const args of toasts)sendRunningToast(...args);
       }finally{busy=false;}
     }catch(e){console.warn('[PhalkLocalAchievements] running achievements',e);}
     finally{if(!stopped)runningTimer=setTimeout(scanRunning,Math.max(0,delay-(Date.now()-started)));}
@@ -4764,7 +4843,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(stopped||account!==user)return;
       if(candidate>0&&!rows.has(candidate)&&manualProgress(user,candidate)?.manualOptIn)manualTemplate(candidate);
       else if(candidate>0&&candidate<0x80000000&&!rows.has(candidate))manualTemplate(candidate);
-      const batch=[],running=runningShortcuts(true);
+      const batch=[],running=runningAchievementApps();
       const recheckStore=changed&&isStoreAchievementShortcut(candidate)&&
         !rows.has(candidate)&&!activityAttempted.has(candidate);
       if(isShortcut&&(force||recheckStore||(changed&&running.has(candidate))||now>=(scanDue.get(selected)||0)))batch.push(selected);
@@ -4793,6 +4872,7 @@ const PluginEntryPointMain = () => ({default: function start() {
         if(stopped||account!==user)return;
         if(!row.achievements?.length)continue;
         if(['phalk-local','gog','epic','retroachievements'].includes(row.source)){
+          preserveCometUnlocks(id,row);
           persistRow(user,id,row);
           if(!sameRow(rows.get(id),row)){rows.set(id,row);count++;}
         }
@@ -7157,7 +7237,7 @@ const PluginEntryPointMain = () => ({default: function start() {
 // ================================================================
 // BEGIN: PhalkLibrary / Startup and cleanup
 // ================================================================
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),syncDuplicateGroups,phalkMenuLabel,callBackend,writeLaunch,refreshPlayBar,publishOverview,observeStoreOverviews,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,linkAndDownloadStoreArt,cancelLinkAndDownloadStoreArt:cancelStoreArtworkBatch,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;restoreDownloadDetails();stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of [...rows.keys()])unpublishManualRow(id,true,true);restoreAllNativeQueries();restoreNativeProgress();removeLibrarySettings();stopControllers();restoreShortcutClassification();window.PhalkGameMusic?.onDismount?.();removeGameProperties();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),syncDuplicateGroups,phalkMenuLabel,callBackend,writeLaunch,refreshPlayBar,publishOverview,observeStoreOverviews,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,linkAndDownloadStoreArt,cancelLinkAndDownloadStoreArt:cancelStoreArtworkBatch,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;restoreDownloadDetails();achievementLifetimeRegistration?.unregister?.();achievementLifetimes.clear();stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of [...rows.keys()])unpublishManualRow(id,true,true);restoreAllNativeQueries();restoreNativeProgress();removeLibrarySettings();stopControllers();restoreShortcutClassification();window.PhalkGameMusic?.onDismount?.();removeGameProperties();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   // Queue local reads before scans and store requests can occupy the backend.
   loadFrontendCache('library');
   const initialGame=viewedApp();
@@ -7176,6 +7256,10 @@ const PluginEntryPointMain = () => ({default: function start() {
   observeStoreOverviews(newValue=>trackDuplicateChange({newValue}));
   panelTimer=setTimeout(watchSelectedShortcut,0);
   nativeTimer=setTimeout(updateNative,0); scanTimer=setTimeout(scan,0);
+  let achievementLifetimeRegistration;
+  try{
+    achievementLifetimeRegistration=window.SteamClient?.GameSessions?.RegisterForAppLifetimeNotifications?.(trackAchievementLifetime);
+  }catch(error){log('Achievement lifetime tracking',error);}
   runningTimer=setTimeout(scanRunning,0);
   playTimer=setTimeout(refreshPlaytime,0);
   loadLinks().then(()=>{if(!stopped){linksReady=true;syncShortcutLibraryLinks();syncSelectedController(viewedApp());publishLibraryData();refreshViewedMetadata();autoLinkViewed();}}).catch(e=>console.warn('[PhalkLocalAchievements] links',e));

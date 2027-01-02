@@ -129,6 +129,95 @@ local function timestamp(value)
   if m<3 then y=y-1;m=m+12 end
   return(365*y+math.floor(y/4)-math.floor(y/100)+math.floor(y/400)+math.floor((153*(m-3)+2)/5)+d-719469)*86400+h*3600+mi*60+s
 end
+-- Comet stores gameplay by Galaxy client ID and user ID, not by GOG product ID.
+local cometClients={}
+local function cometDatabase(game,account,productId)
+  local user=read(account).userId
+  local base=os.getenv('LOCALAPPDATA')
+  if not base or not validAccount(user) then return end
+  local client=cometClients[productId]
+  if not client then
+    local root=os.getenv('GOGDL_CONFIG_PATH') or os.getenv('APPDATA')
+    local manifest=root and storage.readJson(fs.join(root,'heroic_gogdl','manifests',productId))
+    if manifest and tostring(manifest.baseProductId)==productId then client=manifest.clientId end
+    if not validAccount(client) and game.start_dir and game.start_dir~='' then
+      local info=storage.readJson(fs.join(game.start_dir:gsub('"',''),'goggame-'..productId..'.info'))
+      client=info and info.clientId
+    end
+    if not validAccount(client) then
+      local cached=clientCache[productId]
+      client=cached and cached.confirmed and cached.id
+    end
+    if not validAccount(client) then return end
+    cometClients[productId]=client
+  end
+  local path=fs.join(base,'comet','gameplay',client,user,'gameplay.db')
+  if fs.is_file(path) then return path end
+end
+
+local sqlite,ffi
+local function readComet(path)
+  if not sqlite then
+    ffi=require('ffi')
+    ffi.cdef[[
+      int sqlite3_open_v2(const char*, void**, int, const char*);
+      int sqlite3_close(void*);
+      int sqlite3_prepare_v2(void*, const char*, int, void**, const char**);
+      int sqlite3_step(void*);
+      int sqlite3_finalize(void*);
+      const unsigned char* sqlite3_column_text(void*, int);
+      int sqlite3_column_int(void*, int);
+    ]]
+    sqlite=ffi.load('winsqlite3')
+  end
+  local db,stmt=ffi.new('void*[1]'),ffi.new('void*[1]')
+  local function readRows()
+    if sqlite.sqlite3_open_v2(path,db,1,nil)~=0 then return end
+    local sql='SELECT key,unlock_time,name,description,image_url_unlocked,image_url_locked,visible_while_locked,rarity FROM achievement ORDER BY key'
+    if sqlite.sqlite3_prepare_v2(db[0],sql,-1,stmt,nil)~=0 then return end
+    local function text(column)
+      local value=sqlite.sqlite3_column_text(stmt[0],column)
+      if value~=nil then return ffi.string(value) end
+    end
+    local items,unlocks={},{}
+    while true do
+      local status=sqlite.sqlite3_step(stmt[0])
+      if status==101 then break end
+      if status~=100 then return end
+      local key=text(0)
+      if not key or key=='' then return end
+      unlocks[key]=timestamp(text(1))
+      items[#items+1]={id=key,name=text(2) or key,description=text(3) or '',
+        icon=text(4),icon_locked=text(5),hidden=sqlite.sqlite3_column_int(stmt[0],6)==0,
+        global_pct=tonumber(text(7))}
+    end
+    if #items>0 then return items,unlocks end
+  end
+  local ok,items,unlocks=pcall(readRows)
+  if stmt[0]~=nil then sqlite.sqlite3_finalize(stmt[0]) end
+  if db[0]~=nil then sqlite.sqlite3_close(db[0]) end
+  if ok then return items,unlocks end
+end
+
+function FindCometAchievements(game,account,previous)
+  local productId=product(game)
+  if not productId or not validAccount(account) then return end
+  local path=cometDatabase(game,account,productId)
+  if not path then return end
+  local items,unlocks=readComet(path)
+  if not items then return end
+  if previous and previous.source=='gog' and previous.key==productId then
+    local definitions={}
+    for _,item in ipairs(previous.achievements) do definitions[item.id]=item end
+    for i,item in ipairs(items) do
+      items[i]=definitions[item.id] or item
+      unlocks[item.id]=unlocks[item.id] or previous.unlocks[item.id]
+    end
+  end
+  return {appid=string.format('%.0f',game.appid),source='gog',key=productId,
+    title=game.name,achievements=items,unlocks=unlocks,comet=true}
+end
+
 local function negatives()
   if negativeCache then return negativeCache end
   negativeCache={}
