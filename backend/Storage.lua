@@ -252,6 +252,7 @@ end
 local cachePolicies = {
   achievements = {ttl = 30 * 86400, limit = 8 * 1024 * 1024, count = 2048},
   definitions = {ttl = 30 * 86400, limit = 8 * 1024 * 1024, count = 1024},
+  activity = {ttl = 30 * 86400, limit = 2 * 1024 * 1024, count = 1024},
   igdb = {ttl = 30 * 86400, limit = 8 * 1024 * 1024, count = 1024},
   metadata = {ttl = 30 * 86400, limit = 2 * 1024 * 1024, count = 1024},
   library = {ttl = 7 * 86400, limit = 4 * 1024 * 1024, count = 32}

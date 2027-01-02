@@ -2404,6 +2404,7 @@ end
 local frontendCacheScopes = {
   achievements = 'account',
   definitions = 'account',
+  activity = 'account',
   igdb = 'global',
   metadata = 'account',
   library = 'account'
@@ -3088,7 +3089,8 @@ const PluginEntryPointMain = () => ({default: function start() {
     };
     const pending=backendQueue.pending ||= [];
     const priority=method==='GetStoreShortcutState'||method==='GetStoreShortcutIconPaths'||
-      (method==='GetFrontendCache'&&args?.payload?.includes('"namespace":"library"'))||
+      method==='GetGameTime'||method==='GetUserDocument'||
+      (method==='GetFrontendCache'&&/\"namespace\":\"(library|activity|achievements|definitions)\"/.test(args?.payload||''))||
       (['EpicGamesRPC','GOGRPC'].includes(method)&&args?.payload?.includes('"action":"installed"'));
     return new Promise((resolve,reject)=>{
       const item={run,resolve,reject,priority};
@@ -3128,6 +3130,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   const frontendCachePolicies={
     achievements:{account:true,days:30,count:2048,limit:8*1024*1024},
     definitions:{account:true,days:30,count:1024,limit:8*1024*1024},
+    activity:{account:true,days:30,count:1024,limit:2*1024*1024},
     igdb:{account:false,days:30,count:1024,limit:8*1024*1024},
     metadata:{account:true,days:30,count:1024,limit:2*1024*1024},
     library:{account:true,days:7,count:32,limit:4*1024*1024}
@@ -4898,6 +4901,17 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   let localPostState;
   const localPostQueue=window.__PhalkLocalPostQueue||={tail:Promise.resolve()};
+  // Disposable copy of dates and offline posts, shown while the backend answers.
+  function loadActivityCache(){
+    const state=frontendCache('activity');
+    if(!state||state.loaded||state.loading||Date.now()<state.retryAfter)return;
+    loadFrontendCache('activity').then(loaded=>{
+      if(!loaded?.loaded||stopped)return;
+      localActivityCache.clear();
+      const id=Number(viewedApp())>>>0;
+      if(id>=0x80000000)publishNativeActivity?.(id);
+    });
+  }
   function loadLocalPosts(account){
     if(stopped||!account||account!==localPostAccount())return Promise.reject(Error('Steam account changed.'));
     if(localPostState?.account===account)return localPostState.ready;
@@ -4919,9 +4933,14 @@ const PluginEntryPointMain = () => ({default: function start() {
     return state.ready;
   }
   function readLocalPosts(account,id){
-    if(!account||id<0x80000000||localPostState?.account!==account||!localPostState.loaded)return [];
+    if(!account||id<0x80000000||account!==localPostAccount())return [];
+    loadActivityCache();
+    const key='posts.'+id,cached=readFrontendCache('activity',key);
+    if(localPostState?.account!==account||!localPostState.loaded)return Array.isArray(cached)?cached:[];
     const posts=localPostState.entries[String(id)];
-    return Array.isArray(posts)?posts:[];
+    if(Array.isArray(posts)&&posts.length){writeFrontendCache('activity',key,posts);return posts;}
+    if(cached!==null)removeFrontendCache('activity',key);
+    return [];
   }
   function saveLocalPosts(account,id,operation){
     const task=localPostQueue.tail.then(async()=>{
@@ -4935,7 +4954,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(stopped||localPostState!==state||account!==localPostAccount())return true;
       const posts=Array.isArray(result.posts)?result.posts:[];
       if(posts.length)state.entries[String(id)]=posts;
-      else delete state.entries[String(id)];
+      else{delete state.entries[String(id)];removeFrontendCache('activity','posts.'+id);}
       localActivityCache.delete(id);
       publishNativeActivity?.(id);
       return true;
@@ -4973,6 +4992,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       if(!result?.saved)throw Error(result?.error||'Could not save game time.');
       if(gameTimeCurrent(state)){
         state.value=result.saved;
+        writeFrontendCache('activity','dates.'+state.id,result.saved);
         localActivityCache.delete(state.id);
         publishNativeActivity?.(state.id);
       }
@@ -5039,6 +5059,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     }).then(value=>{
       if(gameTimeCurrent(state)&&state.value!==value){
         state.value=value;
+        writeFrontendCache('activity','dates.'+id,value);
         localActivityCache.delete(id);
         publishNativeActivity?.(id);
       }
@@ -5092,8 +5113,11 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(id<0x80000000&&!valid&&!events.length&&base)return base;
     const days=new Map(),source=base?.m_mapActivityByDay;
     if(source?.entries)for(const [key,day] of source.entries())days.set(Number(key),[...(day.events||day.allEvents||day.m_rgEvents||[])]);
-    if(id>=0x80000000&&focusedGameTime?.key===gameTimeKey(id))
-      addGameTimeEvents(days,id,actor,focusedGameTime.value);
+    if(id>=0x80000000){
+      loadActivityCache();
+      const fresh=focusedGameTime?.key===gameTimeKey(id)?focusedGameTime.value:undefined;
+      addGameTimeEvents(days,id,actor,fresh||(account===localPostAccount()?readFrontendCache('activity','dates.'+id):null));
+    }
     if(actor)for(const post of posts){
       const time=activityTime(post.time);
       if(!time||!post.id||typeof post.text!=='string')continue;
@@ -6064,7 +6088,8 @@ const PluginEntryPointMain = () => ({default: function start() {
     }
     React.useEffect(()=>{
       let active=true;
-      setGameTime(null);
+      const cached=shortcut&&playtimeAccount?readFrontendCache('activity','dates.'+appid):null;
+      setGameTime(cached?gameTimeFields(cached):null);
       setGameTimeStatus('');
       if(!shortcut||!playtimeAccount)return;
       const state=loadGameTime(appid);
@@ -7871,6 +7896,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   if(initialGame>=0x80000000){
     loadFrontendCache('achievements');
     loadFrontendCache('definitions');
+    loadActivityCache();
   }
   installPowerMenu().catch(error=>log('Power menu',error));
   installLibraryUrls();

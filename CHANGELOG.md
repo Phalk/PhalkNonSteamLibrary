@@ -2,19 +2,38 @@
 
 ## 0.5.0
 
-- Reworked backend persistence around a dedicated storage layer. Account data, credentials, user documents, frontend caches, music files, tools and temporary work now use separate paths under Millennium's plugin data directory instead of Steam databases or scattered plugin files.
-- Added validated, account-scoped storage and bounded frontend caches with expiry, pruning, invalidation and recovery from invalid cache files. JSON updates use verified writes so a failed save does not replace the previous valid data.
-- Added upgrade handling for existing installs. It moves supported shortcut links, account sessions and IGDB credentials into the new storage layout, records upgrade completion, and cleans up verified legacy files and obsolete store data.
-- Consolidated backend process and filesystem helpers for safe path handling, owned-file cleanup, durable moves, subprocess capture and detaching. Store and feature processes now write through centralized rotating logs in `log`, with limits and cleanup for old tool logs.
-- Updated Epic and GOG achievement backends to resolve store shortcuts from their native identifiers, isolate account state, and expire negative achievement lookups so a prior miss does not block future checks indefinitely.
-- Moved game-music track indexing, tool settings, executables and temporary downloads into managed storage. Startup recovers interrupted jobs and removes unreferenced audio files; replacing or removing a track preserves shared files used by other games.
-- Improved cloud-save process handling and routed cloud operations through centralized process logging.
-- Added **Download art** in Epic and GOG settings to link eligible shortcuts and fill missing artwork across the selected store's library. The operation shows its current game, estimated progress and ETA, can be cancelled, and keeps its status when settings are reopened.
-- Improved artwork matching and fallback. SteamGridDB can search by game title when there is no Steam link, return a Steam AppID that can be linked, and continue when Steam artwork is unavailable. IGDB-linked games can retry missing artwork, and logos remain visible with default placement when Steam layout data is unavailable.
-- Improved Steam shortcut presentation and updates. Store icons and installation status restore from cache sooner, and library changes such as downloads and install-state updates refresh without requiring interaction with the game list or switching focus.
-- Improved Epic and GOG library startup and cache behavior, including non-Steam shortcut loading and installation-state restoration.
-- Improved achievement loading and caching for Steam, Epic Games and GOG, including refreshes for games whose achievement data was already cached.
-- Playtime editing now happens in a Python editor that closes Steam before saving, so Steam no longer overwrites the new values. Game properties show the current values as read-only.
+### Storage, Migration & Backend Architecture
+* **Dedicated storage layer:** Reworked persistence to use separate paths under Millennium's plugin data directory for account data, credentials, documents, caches, music, tools, and temporary files, replacing Steam databases and scattered plugin files.
+* **Safer storage & caches:** Added account-scoped validation, bounded frontend caches (with expiry, pruning, invalidation, and corruption recovery), and verified JSON writes to prevent failed saves from overwriting valid data.
+* **Automatic upgrade & cleanup:** Existing installs now automatically migrate supported shortcut links, account sessions, and IGDB credentials into the new layout, record completion, and clean up verified legacy files and obsolete store data.
+* **Centralized helpers & logging:** Consolidated path handling, owned-file cleanup, durable moves, subprocess capture/detaching, and cloud-save process handling. Diagnostics, Epic, GOG, and music now each write to a single size-limited file under `logs`, automatically trimming old entries and removing obsolete tool logs.
+* **Managed game music:** Moved track indexing, tool settings, executables, and temporary downloads into managed storage. Startup recovers interrupted jobs and removes unreferenced audio, while replacing or removing a track preserves files shared with other games.
+
+### Startup & Performance
+* **Faster library restoration:** Prioritized library caches, store icons, and install status at startup. Epic and GOG now share a single shortcut scan for store identification and icon eligibility, updating new games in batches and retrying only missing entries once Steam is ready.
+* **On-demand loading:** Deferred metadata, IGDB, and achievement caches until needed. Controller compatibility updates only for the selected game (reusing cached details), achievement updates focus on selected/running games, and new shortcuts are classified as they are added.
+* **Live UI updates:** Library changes (such as downloads and install-state updates) now refresh automatically without needing to interact with the game list or switch window focus.
+
+### Artwork & Metadata
+* **Bulk Download art:** Added a **Download art** button below **Add all** in Epic and GOG settings to link eligible shortcuts and fill missing artwork across the store's library. Displays the current game, progress, and ETA; supports cancellation; and preserves status when reopening settings.
+* **Better matching & fallbacks:** SteamGridDB can search by title without a Steam link, return a linkable Steam AppID, and proceed when Steam artwork is unavailable. IGDB-linked games can retry missing artwork, and logos remain visible with default placement when Steam layout data is missing.
+
+### Achievements
+* **Improved Epic & GOG backends:** Resolved store shortcuts using native identifiers, isolated account state, and added expiration to negative lookups so prior misses do not block future checks.
+* **Reliable loading & switching:** Improved achievement loading and caching for Steam, Epic, and GOG, including refreshes for previously cached games. **Achievement source** now reflects the active source without a manual rescan, supports re-enabling after disabling, and clears cached progress/definitions when changing RetroAchievements credentials.
+* **Manual achievements:** Moved **Enable manual achievements** into **Achievement source** for eligible games (including supported native Steam titles). It defaults to disabled, updates the **Manual Achievements** tab immediately, and removes manual progress from the game page when disabled.
+
+### Game Pages, Links & Privacy
+* **Settings layout:** Moved **Epic Games** and **GOG** directly below **External accounts**.
+* **Updated links:** **Store Page** now opens the game's Epic or GOG listing even when linked to Steam. **Community Hub** and **Discussions** open the game's Phalk.net profile and forum for store shortcuts and unlinked games.
+* **Link stability:** Store URLs are saved with shortcut links (existing shortcuts look up missing URLs when selected). The game page hides unavailable actions and recalculates the native link bar on game switch to prevent overlapping buttons.
+* **Privacy sync:** **Mark as Private** / **Unmark as Private** now control **Appear invisible while playing this game** for non-Steam shortcuts, keeping the menu, **Privacy** page, and the red crossed-out eye icon beside the gear in sync.
+
+### Game Time & Activity Feed
+* **Local activity posts:** You can now add local entries directly to the game's activity log. They are stored locally and do not publish to Steam or friends.
+* **New activity events:** Added **Added to library** and **First played** to Steam's activity feed for non-Steam games. Dates and visibility can be edited or hidden separately per account and game in **Game Time**.
+* **Automatic date lookup:** Fetches acquisition dates from Epic's library or GOG's completed orders (skipping refunds and stopping at the matching purchase). Falls back to Steam's addition date or when the shortcut was first opened with the plugin; first-play dates use session history or the first observed launch.
+* **Playtime editor:** **Game Time** displays current playtime values. Choose **Edit Play Times** to open the editor; it requires Python to be installed. **Save and restart Steam** safely closes Steam before writing to `localconfig.vdf` and reopens it afterward, leaving the file untouched if Steam fails to close.
 
 ## 0.4.0
 
