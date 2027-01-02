@@ -910,7 +910,7 @@ function M.storeShortcut(game)
   local args = game.launch_options or ''
   if not args:match('^%s*%-%-headless%s') then return end
   local provider = args:lower():match('[/\\](%a+)%-launch%.ps1"')
-  local name = args:match('%slaunch%s+"([%w%._%-]+)"%s*$')
+  local name = args:match('%slaunch%s+"([%w%._%-]+)"%f[%s%z]')
   if not name or (provider ~= 'epic' and provider ~= 'gog') then return end
   if provider == 'gog' and not name:match('^%d+$') then return end
   return provider, name
@@ -1291,7 +1291,7 @@ function M.prepareJob(store, account, action, appName, installPath)
   if not (store.name == 'GOG' and action == 'prepare') and not store.validId(appName) then
     return nil, 'Invalid ' .. store.name .. ' game identifier.'
   end
-  if action ~= 'install' and action ~= 'uninstall' and action ~= 'import' and action ~= 'prepare' and action ~= 'update' then
+  if action ~= 'install' and action ~= 'uninstall' and action ~= 'import' and action ~= 'prepare' and action ~= 'update' and action ~= 'repair' then
     return nil, 'Unsupported ' .. store.name .. ' operation.'
   end
   if action == 'import' then
@@ -1312,11 +1312,11 @@ function M.prepareJob(store, account, action, appName, installPath)
       return nil, 'Invalid install folder.'
     end
   end
-  if action == 'install' or action == 'uninstall' or action == 'update' then
+  if action == 'install' or action == 'uninstall' or action == 'update' or action == 'repair' then
     local installed, err = store.installedGames()
     if not installed then return nil, err end
     local game = installed[appName]
-    if action == 'update' then
+    if action == 'update' or action == 'repair' then
       if not game then return nil, 'Game is not installed.' end
       installPath = game.install_path
     end
@@ -1358,6 +1358,13 @@ local function pollJob(store)
         job.download_speed = speed
       elseif not speed or not job.speed_sample_at or now - job.speed_sample_at >= 10 then
         job.download_speed = nil
+      end
+    elseif job.stage == 'verify' and job.started and os.time() - job.started > 10 then
+      local stopped, err = process.terminate(job.handle)
+      if stopped then
+        job.handle, job.state, job.error = nil, 'error', store.tools .. ' verification timed out.'
+      else
+        job.error = err
       end
     elseif os.time() - job.started > 90 then
       local stopped, err = process.terminate(job.handle)
@@ -2591,10 +2598,13 @@ local function savePreferenceEntry(req)
 
   local key=req.key
   if key~='autoLink' and key~='achievementToasts' then
-    local shortcut=key:match('^invisible%.(%d+)$')
-    local id=shortcut and tonumber(shortcut)
-    if not id or tostring(id)~=shortcut
-        or id<2147483648 or id>4294967295 then
+    local prefix,digits=key:match('^(%a+)%.(%d+)$')
+    local id=digits and tonumber(digits)
+    -- Invisible applies to shortcuts only; a primary version can also be a Steam game.
+    local minimum=(prefix=='invisible' and 2147483648)
+        or ((prefix=='primary' or prefix=='grouped') and 1)
+    if not id or not minimum or tostring(id)~=digits
+        or id<minimum or id>4294967295 then
       return json.encode({error='Invalid preference key'})
     end
   end
@@ -2946,7 +2956,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   }
   const storeIconUrls=/* @STORE_ICONS@ */ {};
   const storeIconProviders=new Map(),storeShortcutUrls=new Map(),storeUrlLookups=new Map(),customShortcutIcons=new Set();
-  let iconOwner, restoreIconObserver;
+  let iconOwner, restoreIconObserver, providersOwner;
   function setStoreShortcutIcon(id,provider,url){
     id=Number(id)>>>0;
     if(provider)storeIconProviders.set(id,provider);
@@ -2989,6 +2999,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       const changed=[];
       const store=window.appStore;
       for(const [key,provider] of Object.entries(providers||{}))if(provider==='gog'||provider==='epic')storeIconProviders.set(Number(key)>>>0,provider);
+      providersOwner=user;
       for(const [key,provider] of Object.entries(icons)){
         const id=Number(key)>>>0;
         if(!storeIconUrls[provider]||customShortcutIcons.has(id)||!paths?.[provider])continue;
@@ -3002,6 +3013,7 @@ const PluginEntryPointMain = () => ({default: function start() {
       }
       if(changed.length)window.collectionStore?.OnAppOverviewChange?.(changed,[]);
       if(typeof document!=="undefined")syncShortcutLibraryLinks();
+      syncDuplicateGroups();
     }).catch(error=>{if(iconOwner===user)iconOwner=undefined;log('Store icons',error);});
   }
   function observeShortcutIcons(){
@@ -3443,7 +3455,9 @@ const PluginEntryPointMain = () => ({default: function start() {
       if (owner.BIsModOrShortcut===classify) Object.defineProperty(owner,'BIsModOrShortcut',descriptor);
     });
   }
-  let classifiedLibrary;
+  let classifiedLibrary, groupQueue=Promise.resolve();
+  const versionCounts=new Map();
+
   function classifyLibraryShortcuts(apps) {
     installShortcutLogoPosition();
     preserveShortcutMethod(window.appStore,'GetIconURLForApp',(_self,args)=>args[0],storeShortcutIcon);
@@ -4592,6 +4606,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     try{
       const id=viewedApp();
       syncInstallSize(id);
+      checkActiveVersions(id);
       watchBarPanels();
       if(id!==lastSelection){installLibraryUrls();syncShortcutLibraryLinks();}
       for(const host of barPanels.keys())updateBarPanel(host);
@@ -6797,6 +6812,260 @@ const PluginEntryPointMain = () => ({default: function start() {
   function invisibleKey(appid){
     return 'invisible.'+(Number(appid)>>>0);
   }
+  function duplicateName(title){
+    return String(title||'').replace(/[™®©]/g,'').normalize('NFKD').replace(/\p{M}/gu,'')
+      .toLowerCase().replace(/[^\p{L}\p{N}]+/gu,'');
+  }
+  let groupMemo;
+  function duplicateTitle(app){
+    if(app&&(isShortcutApp(app)||app.app_type===1))return app.display_name;
+  }
+  function trackDuplicateChange(change){
+    if(!groupMemo)return;
+    const app=change.newValue;
+    const id=Number(app?.appid??change.name)>>>0;
+    if(groupMemo.titles.get(id)!==duplicateTitle(app))groupMemo.dirty=true;
+  }
+  function duplicateGroups(rescan){
+    const apps=window.appStore?.m_mapApps;
+    if(!apps?.values)return [];
+    const user=currentSteamAccount();
+    if(!rescan&&groupMemo?.user===user&&groupMemo.apps===apps&&groupMemo.size===apps.size&&!groupMemo.dirty)
+      return groupMemo.groups;
+    const groups=new Map(),titles=new Map();
+    for(const app of apps.values()){
+      // app_type 1 is a Steam game; tools, DLC and soundtracks are left alone.
+      const title=duplicateTitle(app);
+      if(!title)continue;
+      const id=Number(app.appid)>>>0;
+      titles.set(id,title);
+      const name=duplicateName(title);
+      if(!name)continue;
+      if(!groups.has(name))groups.set(name,[]);
+      groups.get(name).push(id);
+    }
+    const found=[...groups.values()].filter(ids=>ids.length>1&&ids.some(id=>id>=0x80000000));
+    groupMemo={user,apps,size:apps.size,titles,groups:found};
+    return found;
+  }
+  function storeState(id){
+    return window.PhalkEpicGames?.installState?.(id)??window.PhalkGOG?.installState?.(id);
+  }
+  function versionInstalled(id){
+    if(id<0x80000000){
+      const app=window.appStore?.GetAppOverviewByAppID?.(id);
+      return !!(app?.local_per_client_data?.installed??app?.installed);
+    }
+    // Manual shortcuts have no store state and count as installed.
+    return storeState(id)??!storeIconProviders.has(id);
+  }
+  // Preference order: Manual > Steam > GOG > Epic.
+  function versionRank(id){
+    if(id<0x80000000)return 1;
+    const provider=storeIconProviders.get(id);
+    return provider==='gog'?2:provider==='epic'?3:0;
+  }
+  function activeVersion(user,ids){
+    const chosen=ids.find(id=>preferenceValue(user,'primary.'+id,false));
+    if(chosen!==undefined)return chosen;
+    return [...ids].sort((a,b)=>Number(versionInstalled(b))-Number(versionInstalled(a))
+      ||versionRank(a)-versionRank(b)||a-b)[0];
+  }
+  async function setActiveVersion(appid){
+    const id=Number(appid)>>>0,user=currentSteamAccount();
+    const ids=duplicateGroups().find(group=>group.includes(id));
+    if(!ids)return false;
+    await loadPreferences(user);
+    for(const other of ids){
+      if(other!==id&&preferenceValue(user,'primary.'+other,false))
+        await savePreference(user,'primary.'+other,false);
+    }
+    await savePreference(user,'primary.'+id,true);
+    // An explicit choice is shown even if it was hidden before.
+    await setVersionsHidden([id],false);
+    if(preferenceValue(user,'grouped.'+id,false))await savePreference(user,'grouped.'+id,false);
+    await syncDuplicateGroups();
+    openGamePage(id);
+    return true;
+  }
+  // Active version of each group, with its last known install state.
+  const activeVersions=new Map();
+  let groupingPending=false;
+  function checkActiveVersions(selectedId){
+    const apps=window.appStore?.m_mapApps;
+    if(selectedId>=0x80000000)trackDuplicateChange({name:selectedId,newValue:libraryOverview(selectedId)});
+    if(groupMemo&&apps&&!groupingPending&&(groupMemo.dirty||groupMemo.apps!==apps||groupMemo.size!==apps.size)){
+      groupingPending=true;
+      syncDuplicateGroups(undefined,true).finally(()=>{groupingPending=false;});
+    }
+    for(const [id,installed] of activeVersions){
+      if(versionInstalled(id)===installed)continue;
+      if(!libraryOverview(id))continue;
+      activeVersions.set(id,!installed);
+      // Keep the previous state so the sync can tell an uninstall happened.
+      syncDuplicateGroups(installed?id:undefined);
+    }
+  }
+  function versionLabel(id){
+    if(id<0x80000000)return 'Steam';
+    const provider=storeIconProviders.get(id);
+    return provider==='gog'?'GOG':provider==='epic'?'Epic':'Manual';
+  }
+  function switchVersion(id){
+    return setActiveVersion(id)
+      .then(changed=>{if(changed)showGlobalToast('game-version','Now showing the '+versionLabel(id)+' version.',{duration:5000});})
+      .catch(error=>showGlobalToast('game-version',error.message,{duration:5000}));
+  }
+  function versionTargets(appid){
+    const ids=duplicateGroups().find(group=>group.includes(appid));
+    if(!ids)return [];
+    // A hidden version only offers to become the active one.
+    const app=libraryOverview(appid);
+    if(app&&window.collectionStore?.BIsHidden?.(app.appid))return [appid];
+    return ids.filter(id=>id!==appid);
+  }
+  function versionAction(id,appid){
+    return id===appid?'Set as active version':'Switch to '+versionLabel(id)+' version';
+  }
+  function openVersionMenu(appid,target){
+    const ids=duplicateGroups().find(group=>group.includes(appid));
+    if(!ids?.length)return;
+    const api=window.MILLENNIUM_API,h=window.SP_REACT.createElement;
+    if(!api?.showContextMenu||!api.Menu||!api.MenuItem)return switchVersion(ids[0]);
+    api.showContextMenu(h(api.Menu,{label:'Versions'},...ids.map(id=>{
+      const overviewId=libraryOverview(id)?.appid??id;
+      const isVisible=!window.collectionStore?.BIsHidden?.(overviewId);
+      return h(api.MenuItem,{key:id,onSelected:()=>switchVersion(id)},
+        versionLabel(id)+(isVisible?' (active)':''));
+    })),target);
+  }
+  function VersionButton({appid,count}){
+    const React=window.SP_REACT,h=React.createElement;
+    const ref=React.useRef(null),gearRef=React.useRef(null);
+    // Steam's own button takes part in controller navigation; a plain one does not.
+    const [controls,setControls]=React.useState(nativeSettingsControls);
+    const [look,setLook]=React.useState(null);
+    const Native=controls?.button;
+    React.useEffect(()=>{
+      let active=true;
+      if(!controls)loadSettingsControls().then(found=>{if(active&&found)setControls(found);});
+      return()=>{active=false;};
+    },[controls]);
+    // Borrow the look of the neighbouring settings button, whose class names change between Steam builds.
+    React.useLayoutEffect(()=>{
+      const node=ref.current;
+      let gear;
+      for(let parent=node?.parentElement,depth=0;parent&&!gear&&depth<3;parent=parent.parentElement,depth++)
+        gear=[...parent.querySelectorAll('button,[role="button"],.DialogButton')].find(item=>item!==node&&!item.hasAttribute('data-phalk-versions'));
+      if(!gear)return;
+      gearRef.current=gear;
+      const colors=node.ownerDocument.defaultView.getComputedStyle(gear);
+      setLook({
+        className:String(gear.className).split(/\s+/).filter(name=>!/^gpfocus/.test(name)).join(' '),
+        width:gear.offsetWidth,height:gear.offsetHeight,
+        icon:gear.querySelector('svg')?.getBoundingClientRect().width,
+        background:colors.backgroundColor,color:colors.color
+      });
+    },[appid,Native]);
+    // Put both buttons in one line without moving the settings button from its place.
+    React.useLayoutEffect(()=>{
+      const node=ref.current,row=node?.parentElement,gear=gearRef.current;
+      if(!look||!row||!gear)return;
+      const previous=row.getAttribute('style'),display=node.style.display;
+      row.style.top='';
+      node.style.display='none';
+      const top=gear.getBoundingClientRect().top;
+      node.style.display=display;
+      Object.assign(row.style,{display:'flex',flexDirection:'row',alignItems:'center',position:'relative',height:gear.offsetHeight+'px'});
+      const delta=Math.round(top-gear.getBoundingClientRect().top);
+      row.style.top=delta?delta+'px':'';
+      return ()=>previous===null?row.removeAttribute('style'):row.setAttribute('style',previous);
+    },[look]);
+    const title=count+' other version'+(count>1?'s':'');
+    const size=look?.icon||18;
+    const style={display:'flex',alignItems:'center',justifyContent:'center',flex:'none',padding:0,border:0,margin:0,cursor:'pointer',marginInlineEnd:'12px',
+      ...(look?{width:look.width+'px',minWidth:look.width+'px',height:look.height+'px'}:{})};
+    return h(Native||'button',{ref,type:'button','data-phalk-versions':'',title,'aria-label':title,className:look?.className,style,
+      onClick:event=>openVersionMenu(appid,event.currentTarget)},
+      // Steam marks controller focus with gpfocus and turns the button white.
+      h('style',null,(window.SteamUIStore?.MainInstanceUIMode===4
+        ?'[data-phalk-versions]:hover,[data-phalk-versions].gpfocus{background:#fff!important;color:#0e141b!important}'
+          +'[data-phalk-versions]:hover>svg,[data-phalk-versions].gpfocus>svg{color:#0e141b!important;fill:#0e141b!important}'
+        :'')
+        +(look?'[data-phalk-versions]:not(:hover):not(.gpfocus){background:'+look.background+'!important;color:'+look.color+'!important}':'')),
+      h('svg',{className:'phalk-versions-icon',viewBox:'0 0 24 24',width:size,height:size,fill:'currentColor','aria-hidden':true},
+        h('path',{d:'M12 2 1 8l11 6 11-6ZM3.6 11.4 1 12.8l11 6 11-6-2.6-1.4-8.4 4.6ZM3.6 16.2 1 17.6l11 6 11-6-2.6-1.4-8.4 4.6Z'})));
+  }
+
+  function libraryOverview(id){
+    const store=window.appStore;
+    return store?.GetAppOverviewByAppID?.(id)||store?.m_mapApps?.get(id)||store?.m_mapApps?.get(id|0);
+  }
+  async function setVersionsHidden(ids,hidden){
+    const appIds=ids.map(id=>libraryOverview(id)?.appid).filter(id=>id!==undefined);
+    if(appIds.length)await window.collectionStore.SetAppsAsHidden(appIds,hidden);
+  }
+  function syncDuplicateGroups(uninstalled,rescan){
+    groupQueue=groupQueue.then(()=>applyDuplicateGroups(uninstalled,rescan)).catch(error=>log('Duplicate games',error));
+    return groupQueue;
+  }
+  async function applyDuplicateGroups(uninstalled,rescan){
+    const user=currentSteamAccount(),collections=window.collectionStore;
+    if(stopped||!user||providersOwner!==user||window.appStore?.m_bIsInitialized===false
+      ||typeof collections?.BIsHidden!=='function'||typeof collections?.SetAppsAsHidden!=='function')return;
+    const [state]=await Promise.all([loadPreferences(user),loadFrontendCache('library')]);
+    const hiddenByUs=id=>preferenceValue(user,'grouped.'+id,false);
+    const isHidden=id=>{
+      const app=libraryOverview(id);
+      return !!app&&!!collections.BIsHidden(app.appid);
+    };
+    const hide=[],show=[],grouped=new Set(),counts=new Map(),actives=new Map();
+    let follow;
+    for(const ids of duplicateGroups(rescan)){
+      // Every version shows the button, including hidden ones.
+      for(const id of ids)counts.set(id,ids.length-1);
+      // Versions the user hid manually are left out of the choice.
+      const candidates=ids.filter(id=>hiddenByUs(id)||!isHidden(id));
+      if(!candidates.length)continue;
+      // Until the stores report their state, keep what is already shown.
+      if(candidates.some(id=>storeIconProviders.has(id)&&storeState(id)===undefined)){
+        for(const id of candidates)grouped.add(id);
+        continue;
+      }
+      const lost=candidates.find(id=>(id===uninstalled||activeVersions.get(id)===true)&&!versionInstalled(id));
+      const installed=candidates.filter(versionInstalled);
+      let active=activeVersion(user,candidates);
+      if(lost!==undefined&&installed.length){
+        if(preferenceValue(user,'primary.'+lost,false))await savePreference(user,'primary.'+lost,false);
+        active=follow=activeVersion(user,installed);
+      }else if(!installed.length&&!preferenceValue(user,'primary.'+active,false)){
+        // Nothing to switch to: keep the version already being shown.
+        active=lost??candidates.find(id=>activeVersions.has(id))??active;
+      }
+      actives.set(active,versionInstalled(active));
+      for(const id of candidates){
+        grouped.add(id);
+        if(id===active){if(hiddenByUs(id))show.push(id);}
+        else if(!isHidden(id))hide.push(id);
+      }
+    }
+    // Restore versions that no longer have a duplicate.
+    for(const [key,value] of Object.entries(state.entries)){
+      const id=Number(key.match(/^grouped\.(\d+)$/)?.[1]);
+      if(id&&value===true&&!grouped.has(id)&&libraryOverview(id))show.push(id);
+    }
+    // Record ownership before hiding, so an interrupted run can still be undone.
+    for(const id of hide)if(!hiddenByUs(id))await savePreference(user,'grouped.'+id,true);
+    await setVersionsHidden(hide,true);
+    await setVersionsHidden(show,false);
+    for(const id of show)await savePreference(user,'grouped.'+id,false);
+    versionCounts.clear();
+    for(const [id,count] of counts)versionCounts.set(id,count);
+    activeVersions.clear();
+    for(const [id,installed] of actives)activeVersions.set(id,installed);
+    if(follow!==undefined)openGamePage(follow);
+    notifyShortcutPrivacy(user);
+  }
   const privacyListeners=new Set();
   function notifyShortcutPrivacy(user,key){
     for(const listener of privacyListeners)listener(user,key);
@@ -6831,7 +7100,8 @@ const PluginEntryPointMain = () => ({default: function start() {
     if(typeof type!=='function'||!window.SP_REACT?.useEffect)return type;
     const menu=props?.rgApps?.length===1;
     const id=Number(menu?props.rgApps[0]?.appid:props?.overview?.appid)>>>0;
-    if(id<0x80000000)return type;
+    // Menus of Steam games are also patched, to offer their other versions.
+    if(!id)return type;
     if(privacyTypes.has(type))return privacyTypes.get(type);
     const source=String(type);
     let replacement=type;
@@ -6840,7 +7110,8 @@ const PluginEntryPointMain = () => ({default: function start() {
         const native=type(args);
         const appid=Number(args.rgApps[0].appid)>>>0;
         const enabled=useShortcutPrivacy(appid);
-        if(!native||stopped)return native;
+        if(stopped)return native;
+        if(appid<0x80000000||!native)return native;
         const label=enabled?barText('#GameAction_UnmarkAsPrivate','Unmark as Private'):
           barText('#GameAction_MarkAsPrivate','Mark as Private');
         const onSelected=async()=>{
@@ -6855,10 +7126,19 @@ const PluginEntryPointMain = () => ({default: function start() {
         return window.SP_REACT.cloneElement(native,{disabled:enabled===undefined||!stopInvisibleLaunch,onSelected},label);
       };
     }else if(!menu&&source.includes('GameAction_ThisAppIsPrivate')&&source.includes('D94126')){
-      replacement=function ShortcutPrivateBadge({overview}){
-        const enabled=useShortcutPrivacy(overview.appid);
+      replacement=function ShortcutPrivateBadge(args){
+        const appid=Number(args.overview.appid)>>>0;
+        const enabled=useShortcutPrivacy(appid);
         const React=window.SP_REACT,h=React.createElement;
-        React.useEffect(()=>{if(enabled)loadPrivacyIcon();},[enabled]);
+        React.useEffect(()=>{if(enabled&&appid>=0x80000000)loadPrivacyIcon();},[enabled,appid]);
+        // Rendered as an element so the native hooks stay in their own component.
+        const badge=appid<0x80000000?h(type,args):privacyBadge(enabled);
+        const count=!stopped&&versionCounts.get(appid);
+        if(!count)return badge;
+        return h(React.Fragment,null,h(VersionButton,{appid,count}),badge);
+      };
+      function privacyBadge(enabled){
+        const h=window.SP_REACT.createElement;
         if(!enabled||stopped)return null;
         const title=barText('#GameAction_ThisAppIsPrivate','This game is private');
         return h('div',{className:'vVf8-FxYAQQ-',title,'aria-label':title},
@@ -6866,7 +7146,7 @@ const PluginEntryPointMain = () => ({default: function start() {
           privacyIcon?h(privacyIcon,{className:'qozH2zjxVj0-'}):
             h('svg',{viewBox:'0 0 16 16',className:'qozH2zjxVj0-',fill:'none',stroke:'currentColor',strokeWidth:1.6},
               h('path',{d:'M1 8Q8 -1 15 8Q8 17 1 8M2 14L14 2'}),h('circle',{cx:8,cy:8,r:2})));
-      };
+      }
     }
     privacyTypes.set(type,replacement);
     return replacement;
@@ -7410,15 +7690,20 @@ const PluginEntryPointMain = () => ({default: function start() {
       return;
     }
     const game=games[Math.floor(Math.random()*games.length)];
+    if(!openGamePage(game.appid,true))showGlobalToast('random-game','Could not open the game page.');
+  }
+  // Steam's library list selects the game of the current route.
+  function openGamePage(gameId,keepHistory){
     const ui=window.SteamUIStore;
     const history=ui?.WindowStore?.MainWindowInstance?.History||ui?.ActiveWindowInstance?.History||window.tempNavStore?.m_history;
-    const appid=Number(game.appid)>>>0;
+    const appid=Number(gameId)>>>0;
     const navigator=ui?.ActiveWindowInstance?.Navigator||ui?.WindowStore?.MainWindowInstance?.Navigator;
-    if(ui?.MainInstanceUIMode===4&&typeof navigator?.App==='function')return navigator.App(appid);
-    const path='/library/app/'+appid;
-    if(history?.push)history.push(path);
-    else if(history?.replace)history.replace(path);
-    else showGlobalToast('random-game','Could not open the game page.');
+    if(ui?.MainInstanceUIMode===4&&typeof navigator?.App==='function'){navigator.App(appid);return true;}
+    // Replacing avoids going back to a version that is now hidden.
+    const go=keepHistory?history?.push||history?.replace:history?.replace||history?.push;
+    if(!go)return false;
+    go.call(history,'/library/app/'+appid);
+    return true;
   }
   function randomGameMenuProps(props){
     const children=props?.children;
@@ -7852,7 +8137,7 @@ const PluginEntryPointMain = () => ({default: function start() {
     if (panels && panels[pluginName]===settingsPanel) delete panels[pluginName];
     settingsPanel=undefined;
   }
-  window.PhalkNonSteamLibrary={refresh:()=>scan(true),phalkMenuLabel,callBackend,writeLaunch,refreshPlayBar,publishOverview,observeStoreOverviews,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,linkAndDownloadStoreArt,cancelLinkAndDownloadStoreArt:cancelStoreArtworkBatch,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;restoreDownloadDetails();stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of [...rows.keys()])unpublishManualRow(id,true,true);restoreAllNativeQueries();restoreNativeProgress();removeLibrarySettings();stopControllers();restoreShortcutClassification();window.PhalkGameMusic?.onDismount?.();removeGameProperties();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
+  window.PhalkNonSteamLibrary={refresh:()=>scan(true),syncDuplicateGroups,phalkMenuLabel,callBackend,writeLaunch,refreshPlayBar,publishOverview,observeStoreOverviews,createLibraryCache,setStoreShortcutIcon,restoreCloudPreferences,linkAndDownloadStoreArt,cancelLinkAndDownloadStoreArt:cancelStoreArtworkBatch,showToast:showGlobalToast,clearToast:id=>showGlobalToast(id,''),formStyles,settingsSection,useSettingsUI,createSettingsUI,settingsControlExports,onDismount(){stopped=true;restoreDownloadDetails();stopInvisibleLaunch?.();stopFriendIcons();stopBarPanels();restorePowerMenu?.();syncInstallSize(0);for(const item of globalToastState.items.values())clearTimeout(item.timer);globalToastState.items.clear();globalToastState.node?.remove();globalToastState.node=null;for(const restore of achievementIconObservers.values())restore();for(const id of [...rows.keys()])unpublishManualRow(id,true,true);restoreAllNativeQueries();restoreNativeProgress();removeLibrarySettings();stopControllers();restoreShortcutClassification();window.PhalkGameMusic?.onDismount?.();removeGameProperties();clearTimeout(runningTimer);runningSessions.clear();for(const id of cloudWatches.keys())clearCloudWatch(id);clearTimeout(panelTimer);clearTimeout(scanTimer);clearTimeout(nativeTimer);clearTimeout(linkTimer);friendsGameplayInfoDispose?.();activityDispose?.();restoreActivityLinks?.();restoreLibraryUrls?.();restoreIconUrlResolver();for(const undo of communityLoaders.values())undo();communityLoaders.clear();for(const timer of communityLayoutTimers)clearTimeout(timer);communityLayoutTimers.clear();for(const gallery of communityLayoutElements){const original=communityLayoutOriginals.get(gallery);if(original){gallery.style.width=original.width;gallery.style.maxWidth=original.maxWidth;gallery.style.boxSizing=original.boxSizing;gallery.style.flexWrap=original.flexWrap;}}communityLayoutElements.clear();stopHomePlaytime();for(const id of metadataOriginal.keys())restoreMetadata(id);for(const off of subscriptions.values())try{off?.()}catch{};}};
   // Queue local reads before scans and store requests can occupy the backend.
   loadFrontendCache('library');
   const initialGame=viewedApp();
@@ -7868,6 +8153,7 @@ const PluginEntryPointMain = () => ({default: function start() {
   loadBarLabels().catch(error=>log('Details bar captions',error));
   try{watchBarPanels();}catch(e){log('Details bar',e);}
   log('Standalone frontend started');
+  observeStoreOverviews(newValue=>trackDuplicateChange({newValue}));
   panelTimer=setTimeout(watchSelectedShortcut,0);
   nativeTimer=setTimeout(updateNative,0); scanTimer=setTimeout(scan,0);
   runningTimer=setTimeout(scanRunning,0);
@@ -8045,7 +8331,7 @@ function startStoreLibrary({
           if(!/(^|[\\/])conhost\.exe$/i.test(exe)||!args.includes('--headless'))return;
           const script=args.match(/(?:^|\s)-File\s+"([^"]+)"/i);
           if(!script||script[1].split(/[\\/]/).pop().toLowerCase()!==source+'-launch.ps1')return;
-          const match=args.match(/(?:^|\s)launch\s+"([^"]+)"\s*$/i);
+          const match=args.match(/(?:^|\s)launch\s+"([^"]+)"(?:\s|$)/i);
           if(match&&!discovered.has(match[1]))discovered.set(match[1],id);
         });
         const added=new Map();
@@ -8403,6 +8689,7 @@ function startStoreLibrary({
             const children=React.Children.toArray(group.props.children);
             if(game.installed||(lastJob?.app_name===game.app_name&&['running','paused'].includes(lastJob?.state))){
               if(game.installed)children.push(React.createElement(Item,{key:'PhalkUpdate',onSelected:()=>startOperation('update',game).catch(reportError)},window.PhalkNonSteamLibrary.phalkMenuLabel(game.update_available?'Update available':'Check for updates')));
+              if(game.installed)children.push(React.createElement(Item,{key:'PhalkRepair',onSelected:()=>startOperation('repair',game).catch(reportError)},window.PhalkNonSteamLibrary.phalkMenuLabel('Repair')));
               if(hasUninstall(children))return React.cloneElement(group,undefined,...labelUninstall(children,React));
               // Steam confirms the action before calling OpenUninstallWizard.
               const onSelected=this.GetOnSelectFunctionForAppActions('Uninstall',apps,client);
@@ -8452,7 +8739,7 @@ function startStoreLibrary({
       .map(game=>[game.app_name,game.install_path])),games);
     refreshSteam();
     await discoverShortcuts();
-    refreshSteam();return games;
+    refreshSteam();window.PhalkNonSteamLibrary.syncDuplicateGroups?.(undefined,true);return games;
   }
   async function linkAndDownloadArt(onProgress){
     artCancelRequested=false;
@@ -8628,6 +8915,7 @@ function startStoreLibrary({
     const game=games.find(row=>row.app_name===name);
     if((job.state==='done'&&job.action!=='prepare')||(isGog&&job.action==='import'&&job.install_path)){
       libraryCache.update(name,job.install_path);
+      window.PhalkNonSteamLibrary.syncDuplicateGroups?.();
       if(game){
         game.installed=installedPaths.has(name);
         game.install_path=job.install_path||'';
@@ -8856,6 +9144,7 @@ function startStoreLibrary({
     }
     window.PhalkNonSteamLibrary.restoreCloudPreferences(window[globalName],appIds,result.cloudPreferences,user);
     refreshSteam();
+    window.PhalkNonSteamLibrary.syncDuplicateGroups?.();
     startTimer=setTimeout(loadInstalledState,5*60*1000);
   }
   async function start(){

@@ -28,6 +28,16 @@ The plugin reads achievement progress from local files, syncs progress from Retr
 - **Play music as you browse** by choosing a track for each game.
 - **Sign out of Windows** from the Big Picture power menu.
 
+## Duplicate games
+
+When a non-Steam game has the same name as another game in your library, only one version is shown. Capitalization, accents and punctuation are ignored.
+
+* **Default version:** installed versions come first, then Manual, Steam, GOG and Epic.
+* **Switching:** use **Manage** in the game's context menu. Your choice overrides the default order.
+* **Other versions:** they are moved to Steam's **Hidden Games**, and the game page shows how many there are.
+
+Games you hid yourself stay hidden. Different games that share a name, such as a remake and its original, are grouped too. Grouped versions remain hidden if you disable or remove the plugin, and can be restored from **Hidden Games**.
+
 ## Local achievements
 
 For supported games, the plugin reads the achievement list and progress files on your PC. Steam shows which achievements you've unlocked and which ones are still pending on the game's page.

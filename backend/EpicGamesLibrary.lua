@@ -480,6 +480,8 @@ local function startJob(account, action, appName, installPath)
     end
   elseif action == 'update' then
     args = { '--yes', 'update', appName }
+  elseif action == 'repair' then
+    args = { '--yes', 'repair', appName }
   elseif action == 'uninstall' then
     args = { '--yes', 'uninstall', appName }
   elseif action == 'prepare' then
@@ -539,10 +541,10 @@ local function advanceJob(job)
   local installed, err = installedGames()
   if not installed then return nil, err end
   local game = installed[job.app_name]
-  if (game ~= nil) ~= (job.action ~= 'uninstall') then
+  if job.action ~= 'repair' and (game ~= nil) ~= (job.action ~= 'uninstall') then
     return nil, 'Legendary did not confirm the requested change.'
   end
-  if job.action == 'update' and game then
+  if (job.action == 'update' or job.action == 'repair') and game then
     shared.logUpdate(store, job.app_name .. ' confirmed installed=' .. tostring(game.version or 'unknown'))
   end
   job.state, job.progress = 'done', 100
@@ -558,7 +560,8 @@ store.defaultInstallPath = defaultInstallPath
 store.loadSettings = loadEpicSettings
 store.startJob = startJob
 store.advanceJob = advanceJob
-store.progressPattern = 'Progress:%s*([%d.]+)%%'
+-- Legendary reports verification by file count and downloads by percentage.
+store.progressPattern = '[Pp]rogress:[^%%\r\n]-([%d.]+)%%'
 function store.checkCloudTools()
   if not fs.is_file(legendaryPath) then return 'Legendary is unavailable.' end
 end

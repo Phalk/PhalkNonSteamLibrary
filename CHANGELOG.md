@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.3
+
+* **Duplicate games:** Games with the same name are now grouped into a single library entry. The game page shows how many versions are hidden.
+* Added **Repair** options for GOG and Epic games.
+
 ## 0.5.2
 
 * Fixed Random Game on Big Picture appearing on more places than intended. 

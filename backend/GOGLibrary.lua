@@ -136,7 +136,7 @@ local function ensureDirectories()
   shared.ensureDirectories(root)
 end
 local function infoArgs(name)
-  return {'--auth-config-path',authPath,'info',name,'--platform','windows','--skip-dlcs'}
+  return {'--auth-config-path',authPath,'info',name,'--platform','windows','--with-dlcs'}
 end
 
 local function spawnStage(job, stage, executable, args, tag)
@@ -677,6 +677,26 @@ local function advanceJob(job)
   
   -- A stale manifest survives uninstall; verify files before trusting it again.
   local command = job.action == 'update' and 'update' or 'download'
+  if job.action == 'repair' then
+    local manifest, info = installedManifest(job.path, job.app_name)
+    local repairPath = job.path
+    if not manifest then
+      local saved = readJson(manifestPath(job.app_name))
+      if saved and type(saved.installDirectory) == 'string' and saved.installDirectory ~= '' then
+        repairPath = fs.join(job.path, saved.installDirectory)
+        manifest, info = installedManifest(repairPath, job.app_name)
+      end
+    end
+    local repairArgs = {'--auth-config-path', authPath, 'repair', job.app_name, '--platform', 'windows', '--path', repairPath, '--with-dlcs'}
+    local language = manifest and manifest.HGLInstallLanguage or (info and type(info.languages) == 'table' and info.languages[1])
+    if type(language) == 'string' and language:match('^[%a%-]+$') then
+      repairArgs[#repairArgs + 1] = '--lang'
+      repairArgs[#repairArgs + 1] = language
+    end
+    job.path = repairPath
+    job.partial_path = repairPath
+    return spawnStage(job, 'game', gogdlPath, repairArgs, 'job-' .. job.app_name)
+  end
   if job.action == 'update' then
     local manifest, info = installedManifest(job.path, job.app_name)
     if not manifest then
@@ -696,7 +716,7 @@ local function advanceJob(job)
     end
     job.partial_path = job.path
     return spawnStage(job, 'game', gogdlPath, {'--auth-config-path',authPath,command,job.app_name,
-      '--platform','windows','--path',job.path,'--lang',language,'--skip-dlcs'}, 'job-' .. job.app_name)
+      '--platform','windows','--path',job.path,'--lang',language,'--with-dlcs'}, 'job-' .. job.app_name)
   end
   local manifest = readJson(manifestPath(job.app_name))
   if job.action == 'install' and manifest and type(manifest.installDirectory) == 'string' then
@@ -708,7 +728,7 @@ local function advanceJob(job)
     return spawnStage(job, 'info', gogdlPath, infoArgs(job.app_name), 'info-'..job.app_name)
   end
   return spawnStage(job, 'game', gogdlPath, {'--auth-config-path',authPath,command,job.app_name,
-    '--platform','windows','--path',job.path,'--skip-dlcs'}, 'job-' .. job.app_name)
+    '--platform','windows','--path',job.path,'--with-dlcs'}, 'job-' .. job.app_name)
 end
 local function startJob(account, action, appName, installPath)
   if not isWindows() then return nil, 'Windows required.' end
