@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.5.2
-* Fixed Random Game on Big Picture appearing on more places than intended.
+## 0.5.1.1
+
+* Fixed Random Game on Big Picture appearing on more places than intended. 
 
 ## 0.5.1
 
